@@ -1,0 +1,306 @@
+package imapd_test
+
+import (
+	"errors"
+	"log/slog"
+	"net"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-smtp"
+
+	"github.com/m0wfo/plume/internal/imapd"
+	"github.com/m0wfo/plume/internal/smtpd"
+	"github.com/m0wfo/plume/internal/store"
+)
+
+const (
+	alice = "alice@example.com"
+	bob   = "bob@example.com"
+	hello = "From: Carol <carol@example.org>\r\nTo: alice@example.com\r\nSubject: Hello\r\n" +
+		"Date: Tue, 29 Dec 2026 10:00:00 +0000\r\n\r\nLunch tomorrow?\r\n.\r\nCarol\r\n"
+)
+
+type servers struct{ smtpAddr, imapAddr string }
+
+// start runs both servers with mailboxes for Alice and Bob, whose password is
+// "secret".
+func start(t *testing.T, quota int64) servers {
+	t.Helper()
+	log := slog.New(slog.DiscardHandler)
+	st := store.New([]string{alice, bob}, quota)
+	smtpServer := smtpd.New(st, "mx.example.com", 1000, log)
+	imapServer := imapd.New(st, func(_, password string) bool { return password == "secret" }, log)
+
+	listen := func() net.Listener {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	smtpListener, imapListener := listen(), listen()
+	go smtpServer.Serve(smtpListener)
+	go imapServer.Serve(imapListener)
+	t.Cleanup(func() {
+		smtpServer.Close()
+		imapServer.Close()
+	})
+	return servers{smtpListener.Addr().String(), imapListener.Addr().String()}
+}
+
+func (s servers) send(t *testing.T, msg string, to ...string) {
+	t.Helper()
+	if err := s.trySend(msg, to...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s servers) trySend(msg string, to ...string) error {
+	c, err := smtp.Dial(s.smtpAddr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return c.SendMail("carol@example.org", to, strings.NewReader(msg))
+}
+
+// open logs in and selects INBOX.
+func (s servers) open(t *testing.T, user string, options *imapclient.Options) *imapclient.Client {
+	t.Helper()
+	c, err := imapclient.DialInsecure(s.imapAddr, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if err := c.Login(user, "secret").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// count returns the number of messages in a user's INBOX.
+func (s servers) count(t *testing.T, user string) uint32 {
+	t.Helper()
+	data, err := s.open(t, user, nil).Status("INBOX", &imap.StatusOptions{NumMessages: true}).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *data.NumMessages
+}
+
+func fetch(t *testing.T, c *imapclient.Client, set imap.NumSet, options *imap.FetchOptions) []*imapclient.FetchMessageBuffer {
+	t.Helper()
+	msgs, err := c.Fetch(set, options).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msgs
+}
+
+func wantSMTPCode(t *testing.T, err error, code int) {
+	t.Helper()
+	var smtpErr *smtp.SMTPError
+	if !errors.As(err, &smtpErr) || smtpErr.Code != code {
+		t.Errorf("got error %v, want SMTP code %d", err, code)
+	}
+}
+
+func TestReceiveAndRead(t *testing.T) {
+	s := start(t, 1<<20)
+	s.send(t, hello, "Alice@Example.com")
+
+	c := s.open(t, alice, nil)
+	body := &imap.FetchItemBodySection{}
+	msgs := fetch(t, c, imap.SeqSetNum(1), &imap.FetchOptions{Envelope: true, BodySection: []*imap.FetchItemBodySection{body}})
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1", len(msgs))
+	}
+	if got := msgs[0].Envelope.Subject; got != "Hello" {
+		t.Errorf("subject = %q", got)
+	}
+	raw := string(msgs[0].FindBodySection(body))
+	if !strings.HasSuffix(raw, "\r\n"+hello) {
+		t.Errorf("message was changed: %q", raw)
+	}
+	if !strings.HasPrefix(raw, "Return-Path: <carol@example.org>\r\nReceived: from ") {
+		t.Errorf("trace headers are missing: %q", raw)
+	}
+	if !slices.Contains(msgs[0].Flags, imap.FlagSeen) {
+		t.Errorf("reading the body did not set \\Seen: %v", msgs[0].Flags)
+	}
+
+	if n := s.count(t, bob); n != 0 {
+		t.Errorf("Bob has %d messages, want 0", n)
+	}
+}
+
+func TestSMTPRefusals(t *testing.T) {
+	s := start(t, 1000)
+	wantSMTPCode(t, s.trySend(hello, "someone@elsewhere.example"), 550)
+	wantSMTPCode(t, s.trySend(hello+strings.Repeat("x\r\n", 1000), alice), 552)
+
+	// Fill Alice's mailbox. Mail for both must then reach neither, or the sender
+	// would retry and Bob would get it twice.
+	var err error
+	for range 10 {
+		if err = s.trySend(hello, alice); err != nil {
+			break
+		}
+	}
+	wantSMTPCode(t, err, 452)
+	wantSMTPCode(t, s.trySend(hello, bob, alice), 452)
+	if n := s.count(t, bob); n != 0 {
+		t.Errorf("Bob has %d messages, want 0", n)
+	}
+}
+
+func TestLoginFailure(t *testing.T) {
+	s := start(t, 1<<20)
+	c, err := imapclient.DialInsecure(s.imapAddr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Login(alice, "wrong").Wait(); err == nil {
+		t.Error("logged in with the wrong password")
+	}
+}
+
+// While one client deletes a message, another must keep its sequence numbers
+// until the server has told it about the deletion.
+func TestExpungeSeenByAnotherClient(t *testing.T) {
+	s := start(t, 1<<20)
+	for range 3 {
+		s.send(t, hello, alice)
+	}
+	a := s.open(t, alice, nil)
+	expunged := make(chan uint32, 3)
+	b := s.open(t, alice, &imapclient.Options{UnilateralDataHandler: &imapclient.UnilateralDataHandler{
+		Expunge: func(seqNum uint32) { expunged <- seqNum },
+	}})
+
+	store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagDeleted}}
+	if err := a.Store(imap.SeqSetNum(1, 2), store, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if seqs, err := a.UIDExpunge(imap.UIDSetNum(1)).Collect(); err != nil || !slices.Equal(seqs, []uint32{1}) {
+		t.Fatalf("UID EXPUNGE 1 = %v, %v", seqs, err)
+	}
+
+	if msgs := fetch(t, b, imap.SeqSetNum(3), nil); len(msgs) != 1 || msgs[0].UID != 3 {
+		t.Errorf("message 3 changed before the client was told: %v", msgs)
+	}
+	if err := b.Noop().Wait(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case seqNum := <-expunged:
+		if seqNum != 1 {
+			t.Errorf("EXPUNGE %d, want 1", seqNum)
+		}
+	default:
+		t.Error("NOOP did not report the deletion")
+	}
+	if msgs := fetch(t, b, imap.SeqSetNum(2), nil); len(msgs) != 1 || msgs[0].UID != 3 {
+		t.Errorf("message 2 should now be UID 3: %v", msgs)
+	}
+}
+
+func TestIdleReportsNewMail(t *testing.T) {
+	s := start(t, 1<<20)
+	exists := make(chan uint32, 1)
+	c := s.open(t, alice, &imapclient.Options{UnilateralDataHandler: &imapclient.UnilateralDataHandler{
+		Mailbox: func(data *imapclient.UnilateralDataMailbox) {
+			if data.NumMessages != nil {
+				exists <- *data.NumMessages
+			}
+		},
+	}})
+	idle, err := c.Idle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.send(t, hello, alice)
+	select {
+	case n := <-exists:
+		if n != 1 {
+			t.Errorf("EXISTS %d, want 1", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("IDLE did not report the new message")
+	}
+	if err := idle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := idle.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExamineIsReadOnly(t *testing.T) {
+	s := start(t, 1<<20)
+	s.send(t, hello, alice)
+	c := s.open(t, alice, nil)
+	if _, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	fetch(t, c, imap.SeqSetNum(1), &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{{}}})
+	if msgs := fetch(t, c, imap.SeqSetNum(1), &imap.FetchOptions{Flags: true}); len(msgs[0].Flags) != 0 {
+		t.Errorf("reading set flags: %v", msgs[0].Flags)
+	}
+	store := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagDeleted}}
+	if err := c.Store(imap.SeqSetNum(1), store, nil).Close(); err == nil {
+		t.Error("STORE succeeded")
+	}
+	if err := c.Expunge().Close(); err == nil {
+		t.Error("EXPUNGE succeeded")
+	}
+}
+
+func TestSearch(t *testing.T) {
+	s := start(t, 1<<20)
+	s.send(t, hello, alice)
+	s.send(t, "Subject: =?utf-8?q?Caf=C3=A9?=\r\nContent-Type: text/plain; charset=utf-8\r\n"+
+		"Content-Transfer-Encoding: quoted-printable\r\n\r\nCr=C3=A8me br=C3=BBl=C3=A9e\r\n", alice)
+	c := s.open(t, alice, nil)
+	if err := c.Store(imap.UIDSetNum(1), &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagSeen}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	header := func(key, value string) *imap.SearchCriteria {
+		return &imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: key, Value: value}}}
+	}
+	day := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	for name, tt := range map[string]struct {
+		criteria *imap.SearchCriteria
+		want     []imap.UID
+	}{
+		"all":             {&imap.SearchCriteria{}, []imap.UID{1, 2}},
+		"seen":            {&imap.SearchCriteria{Flag: []imap.Flag{imap.FlagSeen}}, []imap.UID{1}},
+		"unseen":          {&imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagSeen}}, []imap.UID{2}},
+		"from":            {header("From", "CAROL"), []imap.UID{1}},
+		"encoded subject": {header("Subject", "café"), []imap.UID{2}},
+		"encoded body":    {&imap.SearchCriteria{Body: []string{"brûlée"}}, []imap.UID{2}},
+		"body not header": {&imap.SearchCriteria{Body: []string{"Hello"}}, nil},
+		"text in header":  {&imap.SearchCriteria{Text: []string{"hello"}}, []imap.UID{1}},
+		"not":             {&imap.SearchCriteria{Not: []imap.SearchCriteria{*header("From", "carol")}}, []imap.UID{2}},
+		"sent on":         {&imap.SearchCriteria{SentSince: day, SentBefore: day.AddDate(0, 0, 1)}, []imap.UID{1}},
+		"last":            {&imap.SearchCriteria{SeqNum: []imap.SeqSet{{{Start: 0, Stop: 0}}}}, []imap.UID{2}},
+		"past the end":    {&imap.SearchCriteria{UID: []imap.UIDSet{{{Start: 9, Stop: 0}}}}, []imap.UID{2}},
+	} {
+		data, err := c.UIDSearch(tt.criteria, nil).Wait()
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if got := data.AllUIDs(); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: got %v, want %v", name, got, tt.want)
+		}
+	}
+}
