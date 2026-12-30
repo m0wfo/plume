@@ -19,7 +19,7 @@
 
 | Decision | Why it is hard to change | Choice here |
 | --- | --- | --- |
-| Is a message in two folders one message or two? | Merging copies later means guessing which ones were the same | **Open.** Drafted as one message |
+| Is a message in two folders one message or two? | Merging copies later means guessing which ones were the same | One message, chosen by Chris |
 | Who may write to an account? | Every write path relies on the answer | **Open.** Drafted as one process at a time |
 | What an account is | Splitting or merging accounts changes every ID in them | One person, with any number of addresses |
 | ID format | Clients keep IDs for years | Random, prefixed, never reused ([IDs](#ids)) |
