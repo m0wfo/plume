@@ -2,6 +2,7 @@ package imapd
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"time"
@@ -22,12 +23,14 @@ func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 		uids imap.UIDSet
 	)
 	for i, msg := range s.view {
-		if !s.matches(i, criteria) {
+		if ok, err := s.matches(i, criteria); err != nil {
+			return nil, err
+		} else if !ok {
 			continue
 		}
 		num := uint32(i + 1)
 		if kind == imapserver.NumKindUID {
-			num = msg.ID
+			num = uint32(msg.UID)
 			uids.AddNum(imap.UID(num))
 		} else {
 			seqs.AddNum(num)
@@ -48,56 +51,65 @@ func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 
 // matches reports whether the message at an index in the view meets all of the
 // criteria. The checks that parse the message come last.
-func (s *session) matches(i int, c *imap.SearchCriteria) bool {
+func (s *session) matches(i int, c *imap.SearchCriteria) (bool, error) {
 	msg := s.view[i]
 	for _, set := range c.SeqNum {
 		if !s.matcher(set)(i) {
-			return false
+			return false, nil
 		}
 	}
 	for _, set := range c.UID {
 		if !s.matcher(set)(i) {
-			return false
+			return false, nil
 		}
 	}
 	for _, flag := range c.Flag {
 		if !hasFlag(msg, flag) {
-			return false
+			return false, nil
 		}
 	}
 	for _, flag := range c.NotFlag {
 		if hasFlag(msg, flag) {
-			return false
+			return false, nil
 		}
 	}
-	size := int64(len(msg.Raw))
-	if c.Larger != 0 && size <= c.Larger || c.Smaller != 0 && size >= c.Smaller {
-		return false
+	if c.Larger != 0 && msg.Size <= c.Larger || c.Smaller != 0 && msg.Size >= c.Smaller {
+		return false, nil
 	}
-	if !dateInRange(msg.Received, c.Since, c.Before) {
-		return false
+	if !dateInRange(msg.ReceivedAt, c.Since, c.Before) {
+		return false, nil
 	}
 
 	for j := range c.Not {
-		if s.matches(i, &c.Not[j]) {
-			return false
+		if ok, err := s.matches(i, &c.Not[j]); ok || err != nil {
+			return false, err
 		}
 	}
 	for j := range c.Or {
-		if !s.matches(i, &c.Or[j][0]) && !s.matches(i, &c.Or[j][1]) {
-			return false
+		ok, err := s.matches(i, &c.Or[j][0])
+		if !ok && err == nil {
+			ok, err = s.matches(i, &c.Or[j][1])
+		}
+		if !ok || err != nil {
+			return false, err
 		}
 	}
 
 	if len(c.Header) == 0 && len(c.Body) == 0 && len(c.Text) == 0 && c.SentSince.IsZero() && c.SentBefore.IsZero() {
-		return true
+		return true, nil
 	}
-	return matchesContent(msg, c)
+	raw, err := s.raw(msg.ID)
+	if errors.Is(err, store.ErrNoEmail) {
+		return false, nil // destroyed long ago
+	} else if err != nil {
+		return false, err
+	}
+	return matchesContent(raw, c), nil
 }
 
-func matchesContent(msg store.Message, c *imap.SearchCriteria) bool {
+func matchesContent(raw []byte, c *imap.SearchCriteria) bool {
 	// An unknown charset or encoding is an error too, but the entity is usable.
-	entity, _ := message.Read(bytes.NewReader(msg.Raw))
+	entity, _ := message.Read(bytes.NewReader(raw))
 	if entity == nil {
 		return false
 	}

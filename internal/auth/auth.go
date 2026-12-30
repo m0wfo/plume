@@ -4,6 +4,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/m0wfo/plume/internal/store"
 )
 
 const (
@@ -49,7 +52,12 @@ type Config struct {
 	Issuer       string
 	ClientID     string
 	ClientSecret string
-	Addresses    []string // the mailboxes that people can sign in to
+}
+
+// Accounts knows who owns each account, as store.Store does.
+type Accounts interface {
+	ByAddress(ctx context.Context, address string) (store.AccountID, error)
+	SignIn(ctx context.Context, address string, login store.Login, verifiedEmail string) (store.AccountID, error)
 }
 
 // Checker checks app passwords. It is safe for concurrent use.
@@ -57,17 +65,14 @@ type Checker struct {
 	issuer       string
 	clientID     string
 	clientSecret string
+	accounts     Accounts
 	http         *http.Client
 	log          *slog.Logger
 
 	asking singleflight.Group // by token hash
 
-	mu       sync.Mutex
-	endpoint string // for introspection, empty until discovered
-	// owners has the subject that each lower-case address belongs to, or "" if
-	// nobody has signed in to it yet. It lasts as long as the mail does: until
-	// plume stops.
-	owners    map[string]string
+	mu        sync.Mutex
+	endpoint  string // for introspection, empty until discovered
 	answers   map[tokenHash]answer
 	guesses   map[netip.Prefix]guessCount
 	nextSweep time.Time
@@ -93,7 +98,7 @@ type guessCount struct {
 
 // New creates a Checker. It does not contact the identity provider yet, so
 // plume can start and receive mail while that is down.
-func New(cfg Config, log *slog.Logger) (*Checker, error) {
+func New(cfg Config, accounts Accounts, log *slog.Logger) (*Checker, error) {
 	issuer := strings.TrimSuffix(cfg.Issuer, "/")
 	if err := checkURL(issuer); err != nil {
 		return nil, fmt.Errorf("issuer: %w", err)
@@ -101,24 +106,20 @@ func New(cfg Config, log *slog.Logger) (*Checker, error) {
 	if cfg.ClientID == "" || cfg.ClientSecret == "" {
 		return nil, errors.New("the client ID and secret for the identity provider are required")
 	}
-	c := &Checker{
+	return &Checker{
 		issuer:       issuer,
 		clientID:     cfg.ClientID,
 		clientSecret: cfg.ClientSecret,
+		accounts:     accounts,
 		http: &http.Client{
 			Timeout: 10 * time.Second,
 			// A redirect could send the token somewhere else.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		log:     log,
-		owners:  make(map[string]string),
 		answers: make(map[tokenHash]answer),
 		guesses: make(map[netip.Prefix]guessCount),
-	}
-	for _, address := range cfg.Addresses {
-		c.owners[strings.ToLower(address)] = ""
-	}
-	return c, nil
+	}, nil
 }
 
 // checkURL refuses URLs that would send secrets over the network in the clear.
@@ -135,58 +136,45 @@ func checkURL(s string) error {
 	return nil
 }
 
-// Check reports whether the password lets someone at a network address sign in
-// to the mailbox. If it does, a connection that stays open must be checked again
-// at the returned time. Otherwise the error is ErrRefused or ErrUnavailable.
-func (c *Checker) Check(address, password string, from netip.Addr) (again time.Time, err error) {
-	address = strings.ToLower(address)
-	c.mu.Lock()
-	_, known := c.owners[address]
-	c.mu.Unlock()
-	if !known || password == "" {
+// Check returns the account with an address if the password lets someone at a
+// network address sign in to it. A connection that stays open must be checked
+// again at the returned time. The error is ErrRefused or ErrUnavailable.
+func (c *Checker) Check(ctx context.Context, address, password string, from netip.Addr) (id store.AccountID, again time.Time, err error) {
+	// Don't ask the identity provider if the answer can't matter.
+	_, err = c.accounts.ByAddress(ctx, address)
+	if errors.Is(err, store.ErrNoAccount) || password == "" {
 		// Leave the address out, in case someone swapped it with the password.
-		c.log.Info("sign-in refused", "from", from, "reason", "no such mailbox, or no password")
-		return time.Time{}, ErrRefused
+		c.log.Info("sign-in refused", "from", from, "reason", "no such account, or no password")
+		return "", time.Time{}, ErrRefused
+	} else if err != nil {
+		c.log.Error("can't look up an account", "err", err)
+		return "", time.Time{}, ErrUnavailable
 	}
 
 	hash := tokenHash(sha256.Sum256([]byte(password)))
 	// Mail apps open several connections at once. One question is enough.
 	v, err, _ := c.asking.Do(string(hash[:]), func() (any, error) { return c.lookUp(hash, password, from) })
 	if err != nil {
-		return time.Time{}, err
+		return "", time.Time{}, err
 	}
 	ans := v.(answer)
 	refusal := ans.refusal
 	if refusal == "" {
-		refusal = c.claim(address, ans)
-	}
-	if refusal != "" {
-		c.log.Info("sign-in refused", "address", address, "from", from, "reason", refusal)
-		return time.Time{}, ErrRefused
-	}
-	return ans.askAgain, nil
-}
-
-// claim checks that the token's subject owns the address, and returns why not.
-// The first person to sign in with that address as their verified email becomes
-// its owner. From then on only the subject counts, because a deleted user's email
-// can be given to someone else.
-func (c *Checker) claim(address string, ans answer) (refusal string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	switch owner := c.owners[address]; {
-	case owner == ans.subject:
-		return ""
-	case owner != "" || ans.email != address:
-		return "the app password belongs to someone else"
-	}
-	for other, owner := range c.owners {
-		if owner == ans.subject {
-			return "this person already has the mailbox " + other
+		id, err = c.accounts.SignIn(ctx, address, store.Login{Issuer: c.issuer, Subject: ans.subject}, ans.email)
+		switch {
+		case err == nil:
+			return id, ans.askAgain, nil
+		case errors.Is(err, store.ErrNoAccount), errors.Is(err, store.ErrNotOwner):
+			refusal = "the app password belongs to someone else"
+		case errors.Is(err, store.ErrConflict):
+			refusal = "this person already has another account, or someone else has just signed in to this one"
+		default:
+			c.log.Error("can't look up an account", "err", err)
+			return "", time.Time{}, ErrUnavailable
 		}
 	}
-	c.owners[address] = ans.subject
-	return ""
+	c.log.Info("sign-in refused", "address", address, "from", from, "reason", refusal)
+	return "", time.Time{}, ErrRefused
 }
 
 // lookUp returns the remembered answer about a token, or asks for a new one.

@@ -2,12 +2,13 @@
 package smtpd
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 	"github.com/m0wfo/plume/internal/store"
 )
 
-// New creates an SMTP server that accepts mail only for mailboxes in st. It
+// New creates an SMTP server that accepts mail only for accounts in st. It
 // never relays.
 func New(st *store.Store, hostname string, maxMessageBytes int64, log *slog.Logger) *smtp.Server {
 	srv := smtp.NewServer(smtp.BackendFunc(func(c *smtp.Conn) (smtp.Session, error) {
@@ -38,7 +39,7 @@ type session struct {
 	log      *slog.Logger
 
 	from string
-	to   []string
+	to   []store.AccountID
 }
 
 func (s *session) Reset() {
@@ -53,48 +54,79 @@ func (s *session) Mail(from string, _ *smtp.MailOptions) error {
 }
 
 func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
-	if s.store.Mailbox(to) == nil {
+	id, err := s.store.ByAddress(context.Background(), to)
+	if errors.Is(err, store.ErrNoAccount) {
 		return &smtp.SMTPError{
 			Code:         550,
 			EnhancedCode: smtp.EnhancedCode{5, 1, 1},
 			Message:      "No such mailbox here",
 		}
-	}
-	s.to = append(s.to, to)
-	return nil
-}
-
-func (s *session) Data(r io.Reader) error {
-	var raw bytes.Buffer
-	s.writeTraceHeaders(&raw)
-	if _, err := raw.ReadFrom(r); err != nil {
-		return err
-	}
-
-	err := s.store.Deliver(s.to, raw.Bytes())
-	if errors.Is(err, store.ErrMailboxFull) {
-		return &smtp.SMTPError{
-			Code:         452,
-			EnhancedCode: smtp.EnhancedCode{4, 2, 2},
-			Message:      "Mailbox full",
-		}
 	} else if err != nil {
-		return err
+		s.log.Error("can't look up a recipient", "to", to, "err", err)
+		return errTryLater
 	}
-	s.log.Info("message delivered", "from", s.from, "to", s.to, "bytes", raw.Len())
+	if !slices.Contains(s.to, id) {
+		s.to = append(s.to, id)
+	}
 	return nil
 }
 
-// writeTraceHeaders writes the headers that RFC 5321 section 4.4 requires on
-// final delivery.
-func (s *session) writeTraceHeaders(w io.Writer) {
+// Data delivers to one account at a time. If any of them fails, the sender has to
+// send the message to all of them again, and the store recognises it in those that
+// already have it.
+func (s *session) Data(r io.Reader) error {
+	message, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	delivery := store.Delivery{Sender: s.from, Trace: s.traceHeaders(), Message: message}
+
+	var failure error
+	for _, id := range s.to {
+		err := s.deliver(id, delivery)
+		switch {
+		case err == nil:
+			s.log.Info("message delivered", "from", s.from, "account", id, "bytes", len(message))
+		case errors.Is(err, store.ErrAccountFull):
+			s.log.Warn("account full", "from", s.from, "account", id, "bytes", len(message))
+			failure = &smtp.SMTPError{
+				Code:         452,
+				EnhancedCode: smtp.EnhancedCode{4, 2, 2},
+				Message:      "Mailbox full",
+			}
+		default:
+			s.log.Error("can't deliver a message", "from", s.from, "account", id, "err", err)
+			failure = errTryLater
+		}
+	}
+	return failure
+}
+
+func (s *session) deliver(id store.AccountID, delivery store.Delivery) error {
+	ctx := context.Background()
+	account, err := s.store.Open(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = account.Deliver(ctx, delivery)
+	return err
+}
+
+var errTryLater = &smtp.SMTPError{
+	Code:         451,
+	EnhancedCode: smtp.EnhancedCode{4, 3, 0},
+	Message:      "Can't deliver this now, try again later",
+}
+
+// traceHeaders returns the headers that RFC 5321 section 4.4 requires on final
+// delivery.
+func (s *session) traceHeaders() []byte {
 	host, _, err := net.SplitHostPort(s.conn.Conn().RemoteAddr().String())
 	if err != nil {
 		host = "unknown"
 	}
-	fmt.Fprintf(w, "Return-Path: <%s>\r\n", stripControl(s.from))
-	fmt.Fprintf(w, "Received: from %s ([%s])\r\n\tby %s with ESMTP; %s\r\n",
-		stripControl(s.conn.Hostname()), host, s.hostname, time.Now().Format(time.RFC1123Z))
+	return fmt.Appendf(nil, "Return-Path: <%s>\r\nReceived: from %s ([%s])\r\n\tby %s with ESMTP; %s\r\n",
+		stripControl(s.from), stripControl(s.conn.Hostname()), host, s.hostname, time.Now().Format(time.RFC1123Z))
 }
 
 // stripControl keeps text sent by the client from adding header lines.

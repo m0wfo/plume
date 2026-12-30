@@ -15,6 +15,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/m0wfo/plume/internal/store"
+	"github.com/m0wfo/plume/internal/store/memory"
 )
 
 const (
@@ -100,7 +103,13 @@ func setup(t *testing.T) (*Checker, *provider) {
 		"alice-2": claims("a", alice),
 		"bob-1":   claims("b", bob),
 	}}
-	c, err := New(Config{Issuer: issuer + "/", ClientID: "plume", ClientSecret: secret, Addresses: []string{alice, bob}}, slog.New(slog.DiscardHandler))
+	st := store.New(memory.New(), 1<<20)
+	for _, address := range []string{alice, bob} {
+		if _, err := st.AddAccount(t.Context(), address, store.Login{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := New(Config{Issuer: issuer + "/", ClientID: "plume", ClientSecret: secret}, st, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +119,7 @@ func setup(t *testing.T) (*Checker, *provider) {
 
 func check(t *testing.T, c *Checker, address, password string, want error) time.Time {
 	t.Helper()
-	again, err := c.Check(address, password, home)
+	_, again, err := c.Check(t.Context(), address, password, home)
 	if !errors.Is(err, want) {
 		t.Errorf("%s with %s: got %v, want %v", address, password, err, want)
 	}
@@ -234,7 +243,7 @@ func TestGuessesAreLimited(t *testing.T) {
 		p.wantAsked(t, 1+maxGuesses)
 
 		// Someone else, and an app that is already in, are not affected.
-		if _, err := c.Check(bob, "bob-1", netip.MustParseAddr("192.0.2.2")); err != nil {
+		if _, _, err := c.Check(t.Context(), bob, "bob-1", netip.MustParseAddr("192.0.2.2")); err != nil {
 			t.Error(err)
 		}
 		time.Sleep(answerTTL - time.Second)
@@ -264,7 +273,7 @@ func TestNetworkOf(t *testing.T) {
 
 func TestSecretsStayOffTheNetworkAndLogs(t *testing.T) {
 	for _, bad := range []string{"", "id.example.com", "http://id.example.com", "http://localhost.example.com"} {
-		if _, err := New(Config{Issuer: bad, ClientID: "plume", ClientSecret: secret}, slog.Default()); err == nil {
+		if _, err := New(Config{Issuer: bad, ClientID: "plume", ClientSecret: secret}, nil, slog.Default()); err == nil {
 			t.Errorf("issuer %q was accepted", bad)
 		}
 	}
