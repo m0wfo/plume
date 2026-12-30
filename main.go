@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/kong"
+	"github.com/pires/go-proxyproto"
 
 	"github.com/m0wfo/plume/internal/auth"
 	"github.com/m0wfo/plume/internal/imapd"
@@ -30,7 +31,8 @@ type config struct {
 	OIDCIssuer   string   `name:"oidc-issuer" required:"" env:"PLUME_OIDC_ISSUER" placeholder:"URL" help:"Identity provider that issues app passwords."`
 	OIDCClientID string   `name:"oidc-client-id" required:"" env:"PLUME_OIDC_CLIENT_ID" placeholder:"ID" help:"Plume's client ID there. The secret comes only from $PLUME_OIDC_CLIENT_SECRET."`
 	SMTPAddr     string   `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
-	IMAPAddr     string   `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. There is no TLS yet, so it must be on this machine."`
+	IMAPAddr     string   `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. It must be on this machine unless --imap-proxy is set."`
+	IMAPProxy    string   `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
 	Hostname     string   `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
 	// ClientSecret is not a flag, because other users on the machine can see those.
 	ClientSecret    string `kong:"-"`
@@ -76,14 +78,11 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		return err
 	}
 	defer smtpListener.Close()
-	imapListener, err := net.Listen("tcp", cfg.IMAPAddr)
+	imapListener, err := listenIMAP(cfg.IMAPAddr, cfg.IMAPProxy)
 	if err != nil {
 		return err
 	}
 	defer imapListener.Close()
-	if addr, ok := imapListener.Addr().(*net.TCPAddr); !ok || !addr.IP.IsLoopback() {
-		return fmt.Errorf("refusing to serve IMAP on %s: there is no TLS yet, so app passwords would cross the network in the clear", cfg.IMAPAddr)
-	}
 
 	smtpServer := smtpd.New(st, cfg.Hostname, cfg.MaxMessageBytes, log)
 	imapServer := imapd.New(st, checker, log)
@@ -107,6 +106,27 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	imapServer.Close()
 	return err
+}
+
+// listenIMAP listens where only this machine or a proxy that handles TLS can
+// connect.
+func listenIMAP(addr, proxy string) (net.Listener, error) {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	switch proxy {
+	case "plain":
+	case "proxy-protocol":
+		// Connections without the header are refused.
+		return &proxyproto.Listener{Listener: l}, nil
+	default:
+		if tcp, ok := l.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
+			l.Close()
+			return nil, fmt.Errorf("refusing to serve IMAP on %s, because plume has no TLS and app passwords would cross the network in the clear: if a proxy handles TLS, set --imap-proxy", addr)
+		}
+	}
+	return l, nil
 }
 
 // parseMailboxes returns the addresses in lower case.

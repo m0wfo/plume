@@ -1,8 +1,8 @@
 package main
 
 import (
-	"context"
-	"log/slog"
+	"io"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -29,6 +29,9 @@ func TestConfig(t *testing.T) {
 	if cfg.SMTPAddr != ":25" {
 		t.Errorf("the environment did not replace the default: %q", cfg.SMTPAddr)
 	}
+	if cfg.IMAPProxy != "none" {
+		t.Errorf("a proxy is assumed by default: %q", cfg.IMAPProxy)
+	}
 	if cfg.IMAPAddr != ":1143" {
 		t.Errorf("the flag did not win over the environment: %q", cfg.IMAPAddr)
 	}
@@ -46,17 +49,57 @@ func TestParseMailboxes(t *testing.T) {
 	}
 }
 
-func TestRefusesIMAPOnTheNetwork(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel() // so that it stops at once if it does start
-	cfg := config{
-		Mailbox: []string{"alice@example.com"}, SMTPAddr: "127.0.0.1:0",
-		OIDCIssuer: "https://id.example.com", OIDCClientID: "plume", ClientSecret: "x",
-	}
-	for addr, ok := range map[string]bool{"127.0.0.1:0": true, "localhost:0": true, ":0": false, "0.0.0.0:0": false} {
-		cfg.IMAPAddr = addr
-		if err := run(ctx, cfg, slog.New(slog.DiscardHandler)); (err == nil) != ok {
-			t.Errorf("%s: %v", addr, err)
+func TestListenIMAP(t *testing.T) {
+	for _, tt := range []struct {
+		addr, proxy string
+		ok          bool
+	}{
+		{"127.0.0.1:0", "none", true},
+		{"localhost:0", "none", true},
+		{":0", "none", false},
+		{"0.0.0.0:0", "none", false},
+		{":0", "plain", true},
+		{":0", "proxy-protocol", true},
+	} {
+		l, err := listenIMAP(tt.addr, tt.proxy)
+		if err == nil {
+			l.Close()
 		}
+		if (err == nil) != tt.ok {
+			t.Errorf("%s with proxy %s: %v", tt.addr, tt.proxy, err)
+		}
+	}
+}
+
+func TestProxyProtocol(t *testing.T) {
+	l, err := listenIMAP("127.0.0.1:0", "proxy-protocol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	accept := func(sent string) net.Conn {
+		client, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { client.Close() })
+		if _, err := io.WriteString(client, sent); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+
+	conn := accept("PROXY TCP4 203.0.113.7 192.0.2.1 5555 993\r\n")
+	// The IMAP server relies on this type to limit wrong passwords.
+	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || addr.IP.String() != "203.0.113.7" {
+		t.Errorf("remote address = %v", conn.RemoteAddr())
+	}
+	if _, err := accept("a LOGIN alice@example.com secret\r\n").Read(make([]byte, 1)); err == nil {
+		t.Error("a connection without the header was accepted")
 	}
 }

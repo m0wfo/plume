@@ -37,7 +37,8 @@ Each option is a flag or an environment variable. The flag wins if both are set.
 | `--oidc-client-id` | `PLUME_OIDC_CLIENT_ID` | required | plume's client ID there |
 | none | `PLUME_OIDC_CLIENT_SECRET` | required | plume's client secret there. It is not a flag, because other users on the machine can see those |
 | `--smtp-addr` | `PLUME_SMTP_ADDR` | `127.0.0.1:2525` | Where to receive mail |
-| `--imap-addr` | `PLUME_IMAP_ADDR` | `127.0.0.1:1143` | Where to serve IMAP. It has to be on this machine, because there is no TLS yet |
+| `--imap-addr` | `PLUME_IMAP_ADDR` | `127.0.0.1:1143` | Where to serve IMAP. It has to be on this machine unless `--imap-proxy` is set |
+| `--imap-proxy` | `PLUME_IMAP_PROXY` | `none` | What handles TLS in front of IMAP. See [TLS](#tls) |
 | `--hostname` | `PLUME_HOSTNAME` | `localhost` | The name that the SMTP server gives for itself |
 | `--max-message-bytes` | `PLUME_MAX_MESSAGE_BYTES` | 10 MiB | Larger messages are refused |
 | `--max-mailbox-bytes` | `PLUME_MAX_MAILBOX_BYTES` | 64 MiB | Mail that does not fit is refused, and the sender can retry later |
@@ -56,6 +57,22 @@ The username is the email address and the password is an app password. plume ask
 - Each network address can try 20 different wrong passwords in 5 minutes. After that, new ones get the temporary error.
 - App passwords are held only in memory, and never logged.
 
+## TLS
+
+plume has no TLS. A load balancer or similar has to handle it, and pass the plain connection on. Until you say so with
+`--imap-proxy`, plume serves IMAP only to its own machine.
+
+plume limits wrong passwords for each client address, so it has to know that address. Otherwise one attacker could stop everyone from
+signing in on a new device. Choose how the proxy passes it on:
+
+- `plain`: connections arrive with the client's own address, as from an AWS Network Load Balancer with client IP preservation.
+- `proxy-protocol`: each connection starts with a [PROXY header](https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt), as from
+  Fly.io with the `proxy_proto` handler. Connections without one are refused. Don't use this with an AWS
+  Network Load Balancer: it can hold the header back until the client sends something, and IMAP clients wait for the server first.
+
+Make sure that only the proxy can reach plume's IMAP port. Mail apps should use port 993 with TLS from the start, because plume
+does not offer `STARTTLS`.
+
 ## What it does and doesn't do
 
 - It accepts mail only for the mailboxes it serves, and never relays. A message to several mailboxes reaches all of them or none.
@@ -63,7 +80,7 @@ The username is the email address and the password is an app password. plume ask
   blocked nor treated specially.
 - Each user has one folder, `INBOX`. Clients can read, search, flag and delete mail, and `IDLE` reports new mail at once.
   Other folders, `COPY` and `APPEND` are refused.
-- There is no TLS, so plume refuses to serve IMAP to other machines. There is no spam filtering and no SPF, DKIM or DMARC check either. Keep it off the public internet for now.
+- There is no spam filtering and no SPF, DKIM or DMARC check. SMTP has no `STARTTLS` either, so other servers deliver mail unencrypted.
 
 ## Layout
 
