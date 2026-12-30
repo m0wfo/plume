@@ -95,7 +95,7 @@ from the token, and lists that one account.
 
 ### The list of users
 
-For now, plume learns about users from a YAML file, chosen by Chris. The details are proposed here:
+For now, plume learns about users from a YAML file, as Chris suggested. The details are proposed here:
 
 ```yaml
 oidc:
@@ -115,14 +115,15 @@ At startup, plume copies the file into the shared directory, and into each accou
 reads those, not the file, so syncing with the identity provider can replace the file later.
 
 - **A new entry creates the account at once**, so mail can arrive before the person has ever signed in.
-- **The first sign-in links it.** If the account has no `sub` yet, and the token has the listed email with `email_verified`, plume saves
-  the token's issuer and `sub`. After that, only those count. A `sub` that is already linked to one account can't be linked to another.
+- **The first sign-in links it.** If the account has no `sub` yet, and the ID token has the listed email with `email_verified`, plume
+  saves its issuer and `sub`. After that, only those count. A `sub` that is already linked to one account can't be linked to another.
 - **To change someone's email**, edit the entry and give it their `sub`. Without the `sub`, plume can't tell a changed address from a new
   person, so it would start an empty account.
 - **Removing an entry disables the account, and never deletes mail.** Sign-in stops, and senders get a temporary error, so a mistake in
   the file can be fixed before mail bounces. Putting the entry back restores everything.
 - **A bad file changes nothing.** plume refuses to start if the file is invalid, has no users, or lists an address twice.
-- **Every process needs the same file.** Loading it is one transaction and is safe to repeat, so processes can start in any order.
+- **Every process needs the same file.** Loading it is safe to repeat, or to finish after a crash, so processes can start in
+  any order.
 
 Until an account is linked, whoever has that email in the identity provider can claim it. That is acceptable because one person
 controls both lists. oidc-lite marks every email as verified, but for users added by hand it relies on that person having checked.
