@@ -12,15 +12,17 @@
 - **Raw messages live in object storage**, one object per message. The database holds everything needed to list, sort,
   thread and sync mail without opening one.
 - **Every change gets a number** from one counter per account. That number drives JMAP sync, IMAP updates and safe writes.
-- **One plume process writes to an account at a time.** This replaces multi-document transactions, which Invar doesn't have.
-- **Only features that both DocumentDB and Invar have today.** The operations below were tried against real servers of both.
+- **Any plume process can serve any account.** Each change is one database transaction, so processes don't need to coordinate
+  with each other.
+- **DocumentDB first, Invar next.** plume uses few database features. Transactions are the main one that Invar's Mongo API still
+  needs.
 
 ## Decisions that are hard to reverse
 
 | Decision | Why it is hard to change | Choice here |
 | --- | --- | --- |
 | Is a message in two folders one message or two? | Merging copies later means guessing which ones were the same | One message, chosen by Chris |
-| Who may write to an account? | Every write path relies on the answer | **Open.** Drafted as one process at a time |
+| Who may write to an account? | Every write path relies on the answer | Any process, using transactions, chosen by Chris |
 | What an account is | Splitting or merging accounts changes every ID in them | One person, with any number of addresses |
 | ID format | Clients keep IDs for years | Random, prefixed, never reused ([IDs](#ids)) |
 | How messages are threaded | JMAP forbids changing a message's thread | Fixed on arrival, never merged ([threads](#threads)) |
@@ -105,7 +107,7 @@ erDiagram
   }
 ```
 
-A **placement** is stored inside its email, because then filing, moving and deleting a message are each one atomic write. A
+A **placement** is stored inside its email, so that filing, moving or deleting a message changes one document. A
 **thread** is not stored: it is the set of emails with the same `threadId`.
 
 How each protocol sees them:
@@ -147,11 +149,10 @@ Each user's database has four collections. Comments mark fields that aren't obvi
 {
   _id: "account", v: 1,
   historyId: "h7k2",              // changes if the database is restored from a backup
-  modSeq: NumberLong(4182),       // the last complete change
+  modSeq: NumberLong(4182),       // the last change
   changesFloor: NumberLong(900),  // changes up to here have been forgotten
   lastUidValidity: NumberLong(1798631261),
-  usedBytes: NumberLong(73400320),
-  writer: { id: "plume-1", epoch: NumberLong(12), expiresAt: ISODate("2026-12-30T12:01:00Z") }
+  usedBytes: NumberLong(73400320)
 }
 ```
 
@@ -228,7 +229,8 @@ Markers go after 30 days, the period for which
 | `mailboxes` | `modSeq` and `nameKey`, both unique | Changes, and no two siblings with one name |
 | `blobs` | `uploadExpiresAt` | Clean-up |
 
-The unique indexes also catch bugs: if two processes ever write at once, one gets an error instead of corrupting the mailbox.
+The unique indexes on `modSeq` and `uidKeys` are a safety net. Transactions already prevent duplicates, but if a bug breaks
+that, the write fails instead of corrupting the mailbox.
 A deleted mailbox sets `nameKey` to `#` and its ID, and a deleted email keeps `uidKeys`, because an empty value would
 collide with other empty ones.
 
@@ -374,7 +376,8 @@ type EmailUpdate struct {
 **Durability and order**
 
 1. When a write returns, it is durable, and every later read sees it.
-2. Each email or mailbox changes completely or not at all. A call that changes many may stop partway, and returns a result for each.
+2. Each email changes completely or not at all, along with its folder's counts. A call that changes many may be split into several
+   transactions, so it can stop partway. It returns a result for each email.
 3. States only move forward. Every change gets a higher number than all changes before it.
 4. `Changes` never misses a change after the given state. It may repeat one that the client has already seen, which is harmless.
 5. If a state is too old, or from before a restore, `Changes` returns `ErrStateTooOld`. The client then syncs from scratch.
@@ -394,44 +397,65 @@ type EmailUpdate struct {
 
 **Delivery**
 
-13. `Deliver` puts the raw message in object storage first, then the database, so the database never points at a missing object.
-14. Delivering the same message to the same account twice within 7 days stores it once.
+13. All of this holds whichever plume process handles each call.
+14. `Deliver` puts the raw message in object storage first, then the database, so the database never points at a missing object.
+15. Delivering the same message to the same account twice within 7 days stores it once.
 
 **What the store does not promise**
 
 - Nothing is atomic across accounts.
-- `Watch` only says "look again". Callers find out what changed with `Changes`, or by comparing `Index`.
+- `Watch` only says "look again", and may be a few seconds late if another process made the change. Callers find out what changed with `Changes`, or by comparing `Index`.
 - `Query` returns `ErrUnsupported` for text inside messages. Until there is a search index, IMAP `SEARCH BODY` has to read each
   message from object storage.
 
 ## How a write works
 
-Neither database is asked for a multi-document transaction. Instead, the order of writes makes a crash recoverable.
+Every change to an account is one transaction, and its **first statement adds to the account's `modSeq`**. That one rule does
+most of the work:
 
 ```mermaid
 sequenceDiagram
   participant S as SMTP server
-  participant P as Mail store
+  participant P as Any plume process
   participant O as Object storage
   participant D as User's database
   S->>P: Deliver
-  P->>O: 1. put raw message
-  P->>D: 2. insert blob record
-  P->>D: 3. insert email, change 4181, UID 57
-  P->>D: 4. update mailbox, change 4182
-  P->>D: 5. set account to 4182, if still the writer
+  P->>O: put raw message
+  P->>D: begin, add 2 to modSeq
+  Note over D: other writers wait
+  P->>D: read mailbox, get UID 57
+  P->>D: insert email and blob record
+  P->>D: update mailbox counts and next UID
+  P->>D: commit
   P-->>S: delivered
-  P-->>P: wake IMAP and JMAP listeners
 ```
 
-- **One writer.** A process must hold the account's `writer` lease to change it, and it makes one change at a time. Taking over
-  raises `epoch`, so step 5 fails for a process that has lost the lease.
-- **Conditional updates.** Every update names the `modSeq` it expects to replace, and does nothing if that has moved on.
-- **Unclear results.** If a database write times out, the store repeats it until the answer is definite, before it starts another.
-  Database timeouts are shorter than the lease, so a late write can't land under the next writer.
-- **Recovery.** On opening an account, the store looks for anything numbered above the account's `modSeq`. If it finds some, a
-  change was cut short, so it recounts the mailboxes and moves the account forward. The email in step 3 is kept.
-- **Readers** read the account's `modSeq` first and the data second. They can only see too much, never too little.
+- **Writers to one account take turns.** They all update the same document first, so the database orders them. Writers to
+  different accounts never meet, which is what lets plume scale out by adding processes.
+- **Syncing never misses a change.** Change numbers become visible in order, because a higher one can't commit before a lower one.
+  Readers get the `modSeq` first and the data second, and need no transaction.
+- **Snapshot isolation is enough.** Two writers to one account always conflict on that document, so the anomaly that
+  serializable isolation prevents can't happen. The rule is also safe under DocumentDB's weaker default, read committed, because
+  everything the transaction reads comes after it holds the document.
+- **A crash leaves nothing half done.** The transaction rolls back. At worst, an unused object is left for clean-up.
+- **A conflict is retried** by plume, from the start of the transaction. DocumentDB gives up waiting for a locked document after
+  20 ms and returns `WriteConflict` without the label that makes the Go driver retry by itself.
+- **An unclear commit is retried** too, as the Mongo API allows. If that still gives no answer, `Deliver` checks `deliveryKey`.
+- **Transactions stay small.** Object storage is never touched inside one, and changes to many emails are split into batches.
+
+This rule was tested on DocumentDB 1.2-0. Three clients with four writers each made 180 deliveries to one mailbox at about 300 a
+second. No UID or count was wrong, and a reader syncing at the same time missed nothing.
+
+### New mail in other processes
+
+An IMAP `IDLE` connection may be on a different process from the one that delivers. Neither database has change streams today, so:
+
+1. Within a process, `Watch` fires at once.
+2. Across processes, each process reads `modSeq` every few seconds for the accounts that have a client waiting. That is one small
+   read per account, however many clients are connected.
+
+This needs no extra service. If a few seconds is too slow, or the reads cost too much, a message bus or change streams can sit
+behind `Watch` later without changing anything above it. Losing a message on that bus would only cause a delay.
 
 **Several recipients.** Each user has their own copy in their own database, so delivery to all can't be atomic. If one fails,
 plume asks the sender to retry, and `deliveryKey` (a hash of the sender and the message as sent) skips those who already have it.
@@ -454,21 +478,31 @@ type BlobStore interface {
 `Account.Raw` and `Account.PartBody` join the two sides: they look up the email in the database, then stream the right bytes
 from object storage. Lists, flags, threads and envelopes never touch object storage.
 
-Clean-up deletes the object of an email destroyed more than 24 hours ago, unless another email uses it. It also removes
-expired uploads, and objects older than a day that have no blob record. Deleting an account drops its database and its prefix.
+Clean-up can run in any process. It deletes the object of an email destroyed more than 24 hours ago, unless another email uses it. It also removes
+expired uploads, and objects older than a day that have no blob record. It removes the blob record in a transaction before it
+deletes the object, so no new email can start using an object that is about to go. Deleting an account drops its database and its
+prefix.
 
 ## Rules for the database
 
-The `MetaStore` driver may use only this list, which works on DocumentDB 1.2-0 and on Invar's `docdb` branch at `b364feb`:
+The `MetaStore` driver may use only the first column. It works on DocumentDB 1.2-0. Invar's `docdb` branch at `b364feb` runs all of
+it except the two marked rows.
 
-| Use | Avoid | Why |
-| --- | --- | --- |
-| `$set`, `$unset` and whole-document replacement | `$inc`, `$push`, `$addToSet` | Not in Invar yet |
-| Updates that match on `_id` and `modSeq` | Multi-document transactions | Not in Invar yet |
-| `$eq`, `$in`, ranges, `$exists`, `$and`, `$or` | `$elemMatch`, regular expressions | Not in Invar yet |
-| Projections of top-level fields | Projections of nested fields | Not in Invar yet |
-| Plain and unique indexes | Partial, sparse and expiring indexes | Not in Invar yet |
-| Notifications inside plume | Change streams | In neither |
+| Use | Avoid |
+| --- | --- |
+| **Transactions on one account's database (Invar needs these)** | Transactions across databases |
+| **`$inc` in `findAndModify` (Invar needs this)** | `$push`, `$addToSet` |
+| `$set`, `$unset` and whole-document replacement | Update pipelines |
+| `$eq`, `$in`, ranges, `$exists`, `$and`, `$or` | `$elemMatch`, regular expressions |
+| Projections of top-level fields | Projections of nested fields |
+| Plain and unique indexes | Partial, sparse and expiring indexes |
+| Reading `modSeq` to notice changes | Change streams |
+
+**What Invar needs for plume.** Its storage engine already has transactions with snapshot isolation. The Mongo API has to expose them:
+sessions, `commitTransaction` and `abortTransaction`, and an error on conflict that says the transaction can be retried. `$inc` could be
+replaced by a read and a conditional `$set`, but that means more retries when an account is busy.
+
+One Invar process is the only writer to its storage, but it serves many clients, so many plume processes can share it.
 
 `uidKeys` exists because of one more difference. A unique index on `placements.mailboxId` and `placements.uid` works in DocumentDB,
 but Invar indexes every combination of the two, so it would refuse valid messages.
@@ -484,16 +518,22 @@ but Invar indexes every combination of the two, so it would refuse valid message
 
 ## Costs we accept
 
-- Opening a mailbox over IMAP reads one small record for every message in it. That is fine for tens of thousands. Beyond that,
-  the process that holds the lease can cache it.
-- A flag change is up to three small writes, not one.
-- If a plume process dies, its accounts can't be written until its lease expires, about a minute.
+- Writes to one account happen one at a time, however many processes there are. That limits one very busy mailbox, not plume as a
+  whole.
+- A flag change is a transaction of two or three small writes, not one.
+- Opening a mailbox over IMAP reads one small record for every message in it. That is fine for tens of thousands. Beyond that, a
+  process can cache the list and use `Changes` to keep it current.
+- Processes with waiting clients keep reading `modSeq`, so an account's Invar instance can't go idle while a client is connected.
+- plume can't run on Invar until its Mongo API has transactions.
 
 ## Alternatives considered
 
-- **A separate collection of placements.** Easier to query by UID, but every move or delete would span two collections with no
-  transaction to hold them together. IMAP sessions load the UID list anyway.
-- **DocumentDB transactions now, Invar later.** Less code today, but the store's guarantees would rest on something Invar lacks.
+- **A separate collection of placements.** Easier to query by UID, but every move or delete would write more documents, and
+  listing a folder would need a second read. IMAP sessions load the UID list anyway.
+- **One plume process per account, holding a lease.** It needs no transactions, but it needs routing of each user's connections,
+  recovery code, and a pause of about a minute when a process dies.
+- **A change number per mailbox instead of per account.** Writers would collide less, but a move touches two mailboxes, and JMAP
+  wants one state for all of an account's email.
 - **Raw messages in the database.** Documents are limited to 16 MB, and mailboxes would be slow and costly to copy or back up.
 - **Naming objects by a hash of their content.** It saves little, as delivery headers make each copy differ, and it makes safe
   deletion harder.
