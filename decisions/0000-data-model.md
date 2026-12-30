@@ -6,9 +6,8 @@
 
 ## Summary
 
-- **One database per account.** An account is one user's mailbox in one organisation. Someone with a mailbox in two organisations
-  has two accounts, and can reach both with one login.
-- **A small shared directory** holds organisations, domains, and which addresses and logins lead to which account.
+- **One database per account.** An account is the mailbox of one user in the identity provider. A small shared directory says which
+  address and which login lead to it.
 - **JMAP's model is the stored model.** IMAP is derived from it. A message has one permanent ID, can be in several mailboxes,
   and has a separate IMAP UID in each.
 - **Raw messages live in object storage**, one object per message. The database holds everything needed to list, sort,
@@ -25,7 +24,8 @@
 | --- | --- | --- |
 | Is a message in two folders one message or two? | Merging copies later means guessing which ones were the same | One message, chosen by Chris |
 | Who may write to an account? | Every write path relies on the answer | Any process, using transactions, chosen by Chris |
-| What an account is | Splitting or merging accounts changes every ID in them | One user in one organisation, with any number of addresses |
+| What an account is | Splitting or merging accounts changes every ID in them | One user in the identity provider |
+| What links an account to its user | Following the wrong thing can orphan mail, or give it to someone else | The identity provider's fixed user ID, not the email address |
 | ID format | Clients keep IDs for years | Random, prefixed, never reused ([IDs](#ids)) |
 | How messages are threaded | JMAP forbids changing a message's thread | Fixed on arrival, never merged ([threads](#threads)) |
 | Raw message bytes | They can't be rebuilt | Kept exactly as received, never rewritten |
@@ -45,7 +45,7 @@ flowchart TB
   store --> dir[Directory]
   store --> meta[MetaStore]
   store --> blob[BlobStore]
-  dir --> shared[("shared database<br/>organisations, domains,<br/>addresses, accounts, logins")]
+  dir --> shared[("shared database<br/>addresses, accounts")]
   meta --> a[("one account's<br/>database")]
   meta --> b[("another account's<br/>database")]
   blob --> s3[("S3-compatible bucket<br/>one prefix per account")]
@@ -58,11 +58,8 @@ and Invar can share one `MetaStore` driver, and tests get an in-memory one.
 
 | Collection | Fields |
 | --- | --- |
-| `organisations` | `_id` (organisation ID), `name`, `status`, `createdAt` |
-| `domains` | `_id` (domain name), `orgId` |
-| `accounts` | `_id` (account ID), `orgId`, `database`, `cluster`, `blobPrefix`, `status`, `createdAt` |
-| `addresses` | `_id` (normalised address), `accountId` |
-| `access` | `_id` (issuer, subject and account ID), `login` (issuer and subject, indexed), `accountId` (indexed) |
+| `accounts` | `_id` (account ID), `login` (issuer and subject, unique), `database`, `cluster`, `blobPrefix`, `status`, `createdAt` |
+| `addresses` | `_id` (normalised address), `accountId` (indexed) |
 
 People's names, folder names, message counts, storage used, last login and app passwords all stay in the account's own database. `cluster`
 names an entry in plume's configuration, so no connection secrets are stored here. It also lets one account move to Invar
@@ -72,51 +69,35 @@ while the rest stay on DocumentDB.
 and plume connects to all of them. Until each account has its own Invar instance, plume's code is what keeps users apart. So a
 store handle is opened for one account and has no way to name another.
 
-## Organisations, accounts and logins
+## Accounts, logins and addresses
 
-An organisation is what would otherwise be one Google Workspace. For example, Sam works for two of them:
+plume is one uniform service, divided only into accounts. It has no notion of an organisation or workspace.
 
 ```mermaid
 flowchart LR
-  login(["Sam's login"]) --> s1
-  login --> s2
-  subgraph acme [Acme]
-    s1["Sam's Acme account<br/>sam@acme.example<br/>sam@acme-labs.example"]
-  end
-  subgraph birch [Birch]
-    s2["Sam's Birch account<br/>sam@birch.example"]
-  end
-  s1 --> d1[("database")]
-  s2 --> d2[("database")]
+  u1(["user sam@acme.example"]) --> a1["account"] --> d1[("database")]
+  u2(["user sam@birch.example"]) --> a2["account"] --> d2[("database")]
 ```
 
-- **A domain belongs to one organisation**, which can have several. An account's addresses can use any of its organisation's
-  domains, but not another organisation's. The directory checks this when an address is added.
-- **Each account is fully separate**, with its own database, object prefix, IDs and change numbers. A message sent to both of Sam's
-  accounts is stored twice.
-- **A login is not an account.** One login can open several accounts, and `access` has one entry for each pair. This works whether the
-  identity provider gives Sam one identity or one per organisation. It would also allow several people to share a mailbox.
-- **Organisations manage only their own accounts.** The directory knows that one login opens accounts in both, but neither
-  organisation is shown the other's.
-- **Account IDs don't contain the organisation**, so an organisation can be renamed, or change domains, without touching any mail.
+- **One user, one account.** The identity provider treats an email address as one user. Someone with mailboxes in two companies is
+  two users with two addresses, so they have two separate accounts and sign in to each.
+- **An account is linked by the token's issuer and subject (`sub`), not by email.** In oidc-lite, `sub` is a random ID that is never
+  changed or reused. If someone's email changes, they keep their mail, and only the `addresses` row changes.
+- **A new user never inherits mail by having the same email.** If a user is deleted and created again, they get a new `sub`. The
+  address still belongs to the old account until an administrator moves it.
+- **Each account has one address for now.** Addresses have their own collection, so an alias can later be one more row that points to
+  the same account, with no migration. Whether aliases and groups are managed in plume or the identity provider is a later decision.
+- **An account must exist before mail can arrive for it.** How plume learns about new users from the identity provider is also a later
+  decision.
 
-How a client picks an account:
-
-- **IMAP** has one account per connection, chosen by the address used as the username. Any of the account's addresses works. Signing in
-  with a token also needs an `access` entry for that login and account. Sam adds two accounts to their mail app.
-- **JMAP** lists every account the login can open in its session object, and each request names one. So the webmail can show both
-  mailboxes after one sign-in. Each has its own state, so they sync separately.
-
-Adding an organisation means adding its record, its domains, and then an account, addresses and access for each user. How that is
-driven from the identity provider is out of scope.
+IMAP finds the account by the address used as the username, and checks that any token's issuer and subject match it. JMAP finds it
+from the token, and lists that one account.
 
 ## Domain objects
 
 ```mermaid
 erDiagram
-  ORGANISATION ||--o{ DOMAIN : owns
-  ORGANISATION ||--o{ ACCOUNT : has
-  LOGIN }o--o{ ACCOUNT : "can open"
+  LOGIN ||--|| ACCOUNT : opens
   ACCOUNT ||--o{ ADDRESS : "receives mail at"
   ACCOUNT ||--|{ MAILBOX : has
   ACCOUNT ||--o{ EMAIL : has
@@ -171,7 +152,7 @@ Sequence numbers are not stored. They depend on what one IMAP connection has bee
 
 ### IDs
 
-An ID is one letter for its type (`o` organisation, `a` account, `m` email, `t` thread, `b` blob, `f` mailbox), then a
+An ID is one letter for its type (`a` account, `m` email, `t` thread, `b` blob, `f` mailbox), then a
 [ULID](https://github.com/ulid/spec) in lowercase: `m01kdq3v8e2x4n7r9t0w5y6z1ab`. This meets the rules for both
 [JMAP IDs](https://datatracker.ietf.org/doc/html/rfc8620#section-1.2) and
 [IMAP object IDs](https://datatracker.ietf.org/doc/html/rfc8474). IDs are random, not derived from content, so they reveal
@@ -359,13 +340,11 @@ IMAP, JMAP and SMTP use only this. They never see BSON, bucket keys or the datab
 // Accounts finds accounts through the shared directory.
 type Accounts interface {
 	ByAddress(ctx context.Context, address string) (AccountID, error)
-	// ByLogin returns every account that a login can open, perhaps none.
-	ByLogin(ctx context.Context, issuer, subject string) ([]AccountID, error)
+	ByLogin(ctx context.Context, issuer, subject string) (AccountID, error)
 	Open(ctx context.Context, id AccountID) (Account, error)
 }
 
-// Account is one user's mail in one organisation. It can't reach any other
-// account, even one with the same login.
+// Account is one user's mail. It can't reach any other account.
 type Account interface {
 	State(ctx context.Context) (State, error)
 	Changes(ctx context.Context, kind Kind, since State, max int) (Changes, error)
