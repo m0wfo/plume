@@ -1,0 +1,53 @@
+name: Checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # The checks are independent, so each one runs even if an earlier one
+      # failed, and one push shows every problem.
+      - name: gofmt
+        if: ${{ !cancelled() }}
+        run: |
+          diff=$(gofmt -d .)
+          if [ -n "$diff" ]; then
+            echo "$diff"
+            echo "::error::Some files are not formatted. Run 'go fmt ./...'."
+            exit 1
+          fi
+
+      - name: go mod tidy
+        if: ${{ !cancelled() }}
+        run: go mod tidy -diff
+
+      - name: go vet
+        if: ${{ !cancelled() }}
+        run: go vet ./...
+
+      - name: go build
+        if: ${{ !cancelled() }}
+        run: go build ./...
+
+      - name: go test
+        if: ${{ !cancelled() }}
+        run: go test -race ./...
