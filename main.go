@@ -4,31 +4,38 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/alecthomas/kong"
 
+	"github.com/m0wfo/plume/internal/auth"
 	"github.com/m0wfo/plume/internal/imapd"
 	"github.com/m0wfo/plume/internal/smtpd"
 	"github.com/m0wfo/plume/internal/store"
 )
 
+const clientSecretVariable = "PLUME_OIDC_CLIENT_SECRET"
+
 type config struct {
-	Mailbox         []string `required:"" env:"PLUME_MAILBOXES" placeholder:"ADDRESS:PASSWORD" help:"Mailbox to serve. Repeat the flag or separate with commas for more than one."`
-	SMTPAddr        string   `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
-	IMAPAddr        string   `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. There is no TLS yet, so passwords cross the network in the clear."`
-	Hostname        string   `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
-	MaxMessageBytes int64    `env:"PLUME_MAX_MESSAGE_BYTES" default:"10485760" help:"Largest message to accept."`
-	MaxMailboxBytes int64    `env:"PLUME_MAX_MAILBOX_BYTES" default:"67108864" help:"Most mail to keep in memory for each mailbox. Mail that does not fit is refused."`
+	Mailbox      []string `required:"" env:"PLUME_MAILBOXES" placeholder:"ADDRESS" help:"Mailbox to serve. Repeat the flag or separate with commas for more than one."`
+	OIDCIssuer   string   `name:"oidc-issuer" required:"" env:"PLUME_OIDC_ISSUER" placeholder:"URL" help:"Identity provider that issues app passwords."`
+	OIDCClientID string   `name:"oidc-client-id" required:"" env:"PLUME_OIDC_CLIENT_ID" placeholder:"ID" help:"Plume's client ID there. The secret comes only from $PLUME_OIDC_CLIENT_SECRET."`
+	SMTPAddr     string   `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
+	IMAPAddr     string   `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. There is no TLS yet, so it must be on this machine."`
+	Hostname     string   `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
+	// ClientSecret is not a flag, because other users on the machine can see those.
+	ClientSecret    string `kong:"-"`
+	MaxMessageBytes int64  `env:"PLUME_MAX_MESSAGE_BYTES" default:"10485760" help:"Largest message to accept."`
+	MaxMailboxBytes int64  `env:"PLUME_MAX_MAILBOX_BYTES" default:"67108864" help:"Most mail to keep in memory for each mailbox. Mail that does not fit is refused."`
 }
 
 func main() {
@@ -37,6 +44,7 @@ func main() {
 		kong.Name("plume"),
 		kong.Description("Receives mail over SMTP, keeps it in memory and serves it over IMAP. Everything is lost when it stops."),
 	)
+	cfg.ClientSecret = os.Getenv(clientSecretVariable)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -45,13 +53,21 @@ func main() {
 
 // run serves until ctx is done or a server fails.
 func run(ctx context.Context, cfg config, log *slog.Logger) error {
-	passwords, err := parseMailboxes(cfg.Mailbox)
+	addresses, err := parseMailboxes(cfg.Mailbox)
 	if err != nil {
 		return err
 	}
-	var addresses []string
-	for address := range passwords {
-		addresses = append(addresses, address)
+	if cfg.ClientSecret == "" {
+		return fmt.Errorf("set %s to plume's client secret at the identity provider", clientSecretVariable)
+	}
+	checker, err := auth.New(auth.Config{
+		Issuer:       cfg.OIDCIssuer,
+		ClientID:     cfg.OIDCClientID,
+		ClientSecret: cfg.ClientSecret,
+		Addresses:    addresses,
+	}, log)
+	if err != nil {
+		return err
 	}
 	st := store.New(addresses, cfg.MaxMailboxBytes)
 
@@ -65,12 +81,12 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		return err
 	}
 	defer imapListener.Close()
+	if addr, ok := imapListener.Addr().(*net.TCPAddr); !ok || !addr.IP.IsLoopback() {
+		return fmt.Errorf("refusing to serve IMAP on %s: there is no TLS yet, so app passwords would cross the network in the clear", cfg.IMAPAddr)
+	}
 
 	smtpServer := smtpd.New(st, cfg.Hostname, cfg.MaxMessageBytes, log)
-	imapServer := imapd.New(st, func(address, password string) bool {
-		want, ok := passwords[strings.ToLower(address)]
-		return ok && subtle.ConstantTimeCompare([]byte(password), []byte(want)) == 1
-	}, log)
+	imapServer := imapd.New(st, checker, log)
 
 	failed := make(chan error, 2)
 	go func() { failed <- smtpServer.Serve(smtpListener) }()
@@ -93,21 +109,22 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	return err
 }
 
-// parseMailboxes turns "address:password" entries into passwords by lower-case
-// address.
-func parseMailboxes(entries []string) (map[string]string, error) {
-	passwords := make(map[string]string)
+// parseMailboxes returns the addresses in lower case.
+func parseMailboxes(entries []string) ([]string, error) {
+	var addresses []string
 	for i, entry := range entries {
-		address, password, _ := strings.Cut(entry, ":")
-		address = strings.ToLower(strings.TrimSpace(address))
+		address := strings.ToLower(strings.TrimSpace(entry))
 		// Leave the entry out of errors, because it may hold a password.
-		if !strings.Contains(address, "@") || password == "" {
-			return nil, fmt.Errorf("mailbox %d is not in the form address:password", i+1)
+		if strings.Contains(address, ":") {
+			return nil, fmt.Errorf("mailbox %d has a password: give only the address, because the identity provider issues the passwords", i+1)
 		}
-		if _, ok := passwords[address]; ok {
+		if !strings.Contains(address, "@") {
+			return nil, fmt.Errorf("mailbox %d is not an email address", i+1)
+		}
+		if slices.Contains(addresses, address) {
 			return nil, fmt.Errorf("mailbox %s is given twice", address)
 		}
-		passwords[address] = password
+		addresses = append(addresses, address)
 	}
-	return passwords, nil
+	return addresses, nil
 }
