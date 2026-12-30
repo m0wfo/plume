@@ -58,25 +58,17 @@ and Invar can share one `MetaStore` driver, and tests get an in-memory one.
 
 | Collection | Fields |
 | --- | --- |
-| `accounts` | `_id` (account ID), `login` (issuer and subject, unique), `tenant`, `cluster`, `blobPrefix`, `status`, `createdAt` |
+| `accounts` | `_id` (account ID), `login` (issuer and subject, unique), `database`, `cluster`, `blobPrefix`, `status`, `createdAt` |
 | `addresses` | `_id` (normalised address), `accountId` (indexed) |
 
 People's names, folder names, message counts, storage used and last login all stay in the account's own database. `cluster`
 names an entry in plume's configuration, so no connection secrets are stored here. It also lets one account move to Invar
 while the rest stay on DocumentDB.
 
-**Connecting to an account's database.** plume doesn't create databases. It connects to one that already exists, and creates only the
-collections and indexes inside it.
-
-- `tenant` says which database is the account's, and `cluster` says how to reach it. The `MetaStore` driver turns the two into a
-  connection, and nothing above it sees either.
-- On DocumentDB, `tenant` is the database name. DocumentDB creates a database on its first write, so there is nothing to set up.
-- On Invar, a control plane that is still being developed will route each connection to the right database. How the tenant is passed is
-  left open. It must be something the server receives: the Go driver accepts an unknown connection string parameter, such as
-  `?tenant=…`, but never sends it. The host name, user name, database name and `appName` are sent.
-- `tenant` only routes. It is not a secret, and must not be enough on its own to open a database.
-- If each tenant needs its own connection string, it also needs its own driver client and connections. plume opens these on demand,
-  closes idle ones and limits the total.
+**Creating databases is not plume's job.** plume uses a database that already exists, and creates only the collections and indexes
+inside it. How Invar routes plume to a tenant's database is left open. For now, plume shares one driver client per cluster and picks
+the account's database by name, which the driver sends with every command. The `MetaStore` driver does this in one place, so it can
+change later without touching anything else.
 
 **Separate databases are not yet separate access.** In DocumentDB, a "database" is a label on tables in one Postgres database,
 and plume connects to all of them. Until each account has its own Invar instance, plume's code is what keeps users apart. So a
@@ -116,7 +108,6 @@ oidc:
 
 users:
   - email: sam@acme.example
-    tenant: 7f3a91…              # optional on DocumentDB, where the default is the account ID
   - email: kim@birch.example
     sub: 0b9c6d1e-…              # optional, links the account without waiting for a sign-in
 ```
@@ -124,7 +115,7 @@ users:
 The file holds no secrets. At startup, plume copies it into the shared directory. Everything else reads the directory, not the file, so
 syncing with the identity provider can replace the file later.
 
-- **A new entry creates the account at once**, in a database that must already be reachable, so mail can arrive before the person has ever signed in.
+- **A new entry creates the account at once**, so mail can arrive before the person has ever signed in.
 - **The first sign-in links it.** If the account has no `sub` yet, and the identity provider confirms the listed email as verified, plume
   saves the issuer and `sub`. This works from the webmail or a mail app. After that, only those count. A `sub` that is already linked to one account can't be linked to another.
 - **To change someone's email**, edit the entry and give it their `sub`. Without the `sub`, plume can't tell a changed address from a new
@@ -627,7 +618,6 @@ but Invar indexes every combination of the two, so it would refuse valid message
 - A flag change is a transaction of two or three small writes, not one.
 - Opening a mailbox over IMAP reads one small record for every message in it. That is fine for tens of thousands. Beyond that, a
   process can cache the list and use `Changes` to keep it current.
-- With one connection string per tenant, connections grow with the number of accounts in use on each process.
 - Processes with waiting clients keep reading `modSeq`, so an account's Invar instance can't go idle while a client is connected.
 - Signing in depends on the identity provider being up. Mail is still delivered when it isn't.
 - plume can't run on Invar until its Mongo API has transactions.
