@@ -5,7 +5,10 @@ package imapd
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"log/slog"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +18,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-message/textproto"
 
+	"github.com/m0wfo/plume/internal/auth"
 	"github.com/m0wfo/plume/internal/store"
 )
 
@@ -25,17 +29,31 @@ const (
 
 var systemFlags = []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted, imap.FlagDraft}
 
+// closeTimeout is how long a client may take to read why it is disconnected.
+const closeTimeout = 5 * time.Second
+
+// Authenticator checks someone's password, as auth.Checker does. The password
+// must be checked again at the returned time if the connection is still open.
+type Authenticator interface {
+	Check(address, password string, from netip.Addr) (again time.Time, err error)
+}
+
 // New creates an IMAP server for the mailboxes in st. A user's name is the
-// address of their mailbox, and authenticate checks their password. Passwords
-// are accepted without TLS.
-func New(st *store.Store, authenticate func(address, password string) bool, log *slog.Logger) *imapserver.Server {
+// address of their mailbox. Passwords are accepted without TLS.
+func New(st *store.Store, authenticator Authenticator, log *slog.Logger) *imapserver.Server {
 	// Everything is lost on restart, and message IDs start again at 1. A new
 	// UIDVALIDITY tells clients to drop what they cached.
 	uidValidity := uint32(time.Now().Unix())
 
 	return imapserver.New(&imapserver.Options{
-		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return &session{store: st, authenticate: authenticate, uidValidity: uidValidity}, nil, nil
+		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return &session{
+				conn:          conn,
+				store:         st,
+				authenticator: authenticator,
+				uidValidity:   uidValidity,
+				closed:        make(chan struct{}),
+			}, nil, nil
 		},
 		Caps: imap.CapSet{
 			imap.CapIMAP4rev1: {},
@@ -49,9 +67,11 @@ func New(st *store.Store, authenticate func(address, password string) bool, log 
 
 // session is one IMAP connection.
 type session struct {
-	store        *store.Store
-	authenticate func(address, password string) bool
-	uidValidity  uint32
+	conn          *imapserver.Conn
+	store         *store.Store
+	authenticator Authenticator
+	uidValidity   uint32
+	closed        chan struct{}
 
 	mbox *store.Mailbox // the user's mailbox, nil until they log in
 
@@ -71,14 +91,50 @@ type session struct {
 
 var _ imapserver.Session = (*session)(nil)
 
-func (s *session) Close() error { return nil }
+func (s *session) Close() error {
+	close(s.closed)
+	return nil
+}
 
 func (s *session) Login(username, password string) error {
-	if !s.authenticate(username, password) {
+	var from netip.Addr
+	if addr, ok := s.conn.NetConn().RemoteAddr().(*net.TCPAddr); ok {
+		from = addr.AddrPort().Addr().Unmap()
+	}
+	again, err := s.authenticator.Check(username, password, from)
+	if errors.Is(err, auth.ErrRefused) {
 		return imapserver.ErrAuthFailed
+	} else if err != nil {
+		// Not AUTHENTICATIONFAILED, which makes mail apps ask for a new password.
+		return errUnavailable
 	}
 	s.mbox = s.store.Mailbox(username)
+	go s.keepChecking(username, password, from, again)
 	return nil
+}
+
+// keepChecking disconnects the client once its password no longer works.
+func (s *session) keepChecking(username, password string, from netip.Addr, again time.Time) {
+	for {
+		select {
+		case <-time.After(time.Until(again)):
+		case <-s.closed:
+			return
+		}
+		var err error
+		if again, err = s.authenticator.Check(username, password, from); err == nil {
+			continue
+		}
+		// Bye waits for a response that is being written, and the client may have
+		// stopped reading it.
+		defer time.AfterFunc(closeTimeout, func() { s.conn.NetConn().Close() }).Stop()
+		reason := "Sign in again"
+		if !errors.Is(err, auth.ErrRefused) {
+			reason = errUnavailable.Text
+		}
+		s.conn.Bye(reason)
+		return
+	}
 }
 
 func (s *session) Select(name string, options *imap.SelectOptions) (*imap.SelectData, error) {
@@ -417,6 +473,11 @@ var (
 		Type: imap.StatusResponseTypeNo,
 		Code: imap.ResponseCodeCannot,
 		Text: "Not supported by this server",
+	}
+	errUnavailable = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeUnavailable,
+		Text: "Can't check your password right now, try again later",
 	}
 	errReadOnly = &imap.Error{
 		Type: imap.StatusResponseTypeNo,

@@ -4,15 +4,19 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
 
+	"github.com/m0wfo/plume/internal/auth"
 	"github.com/m0wfo/plume/internal/imapd"
 	"github.com/m0wfo/plume/internal/smtpd"
 	"github.com/m0wfo/plume/internal/store"
@@ -27,14 +31,29 @@ const (
 
 type servers struct{ smtpAddr, imapAddr string }
 
+// authFunc checks passwords in tests.
+type authFunc func(password string) (time.Time, error)
+
+func (f authFunc) Check(_, password string, _ netip.Addr) (time.Time, error) { return f(password) }
+
 // start runs both servers with mailboxes for Alice and Bob, whose password is
 // "secret".
 func start(t *testing.T, quota int64) servers {
 	t.Helper()
+	return startWith(t, quota, func(password string) (time.Time, error) {
+		if password != "secret" {
+			return time.Time{}, auth.ErrRefused
+		}
+		return time.Now().Add(time.Hour), nil
+	})
+}
+
+func startWith(t *testing.T, quota int64, check authFunc) servers {
+	t.Helper()
 	log := slog.New(slog.DiscardHandler)
 	st := store.New([]string{alice, bob}, quota)
 	smtpServer := smtpd.New(st, "mx.example.com", 1000, log)
-	imapServer := imapd.New(st, func(_, password string) bool { return password == "secret" }, log)
+	imapServer := imapd.New(st, check, log)
 
 	listen := func() net.Listener {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -163,14 +182,57 @@ func TestSMTPRefusals(t *testing.T) {
 }
 
 func TestLoginFailure(t *testing.T) {
-	s := start(t, 1<<20)
+	s := startWith(t, 1<<20, func(password string) (time.Time, error) {
+		if password == "wrong" {
+			return time.Time{}, auth.ErrRefused
+		}
+		return time.Time{}, auth.ErrUnavailable
+	})
 	c, err := imapclient.DialInsecure(s.imapAddr, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if err := c.Login(alice, "wrong").Wait(); err == nil {
-		t.Error("logged in with the wrong password")
+	// Only the first code may make a mail app ask for a new password.
+	for password, code := range map[string]imap.ResponseCode{
+		"wrong":   imap.ResponseCodeAuthenticationFailed,
+		"unknown": imap.ResponseCodeUnavailable,
+	} {
+		for how, err := range map[string]error{
+			"LOGIN":        c.Login(alice, password).Wait(),
+			"AUTHENTICATE": c.Authenticate(sasl.NewPlainClient("", alice, password)),
+		} {
+			var imapErr *imap.Error
+			if !errors.As(err, &imapErr) || imapErr.Code != code {
+				t.Errorf("%s with %s: got %v, want code %s", how, password, err, code)
+			}
+		}
+	}
+}
+
+// A connection that stays open, even in IDLE, must end when its password stops
+// working.
+func TestDisconnectedWhenPasswordStopsWorking(t *testing.T) {
+	for _, reason := range []error{auth.ErrRefused, auth.ErrUnavailable} {
+		var checks atomic.Int32
+		s := startWith(t, 1<<20, func(string) (time.Time, error) {
+			if checks.Add(1) == 4 {
+				return time.Time{}, reason
+			}
+			return time.Now().Add(100 * time.Millisecond), nil
+		})
+		c := s.open(t, alice, nil)
+		if _, err := c.Idle(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-c.Closed():
+		case <-time.After(5 * time.Second):
+			t.Errorf("still connected after %v", reason)
+		}
+		if n := checks.Load(); n != 4 {
+			t.Errorf("checked %d times, want 4", n)
+		}
 	}
 }
 
