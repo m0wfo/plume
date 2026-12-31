@@ -23,15 +23,30 @@ const (
 	maxMailboxName = 255 // bytes
 )
 
-// init creates the counters and the INBOX of a new account.
+// firstMailboxes are the mailboxes of a new account. Without the ones after INBOX,
+// each mail app would create its own, under names that others don't recognise.
+var firstMailboxes = []NewMailbox{
+	{Name: inboxName, Role: Inbox, IsSubscribed: true},
+	{Name: "Drafts", Role: Drafts, IsSubscribed: true},
+	{Name: "Sent", Role: Sent, IsSubscribed: true},
+	{Name: "Archive", Role: Archive, IsSubscribed: true},
+	{Name: "Junk", Role: Junk, IsSubscribed: true},
+	{Name: "Trash", Role: Trash, IsSubscribed: true},
+}
+
+// init creates the counters and the first mailboxes of a new account.
 func (a *Account) init(ctx context.Context) error {
 	return a.write(ctx, func(t *txn) error {
 		if t.account.History != "" {
 			return nil
 		}
 		t.account.History = newID("h")
-		_, err := t.createMailbox(NewMailbox{Name: inboxName, Role: Inbox, IsSubscribed: true})
-		return err
+		for _, n := range firstMailboxes {
+			if _, err := t.createMailbox(n); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -80,11 +95,19 @@ func (t *txn) createMailbox(n NewMailbox) (*MailboxRecord, error) {
 	return m, nil
 }
 
+// CheckMailboxName returns ErrMailboxName if no mailbox can have this name.
+func CheckMailboxName(name string) error {
+	if name == "" || len(name) > maxMailboxName || !utf8.ValidString(name) ||
+		strings.ContainsFunc(name, func(r rune) bool { return r == '/' || unicode.IsControl(r) }) {
+		return ErrMailboxName
+	}
+	return nil
+}
+
 // checkMailbox checks a new or changed mailbox against the others.
 func (t *txn) checkMailbox(m *MailboxRecord) error {
-	if m.Name == "" || len(m.Name) > maxMailboxName || !utf8.ValidString(m.Name) ||
-		strings.ContainsFunc(m.Name, func(r rune) bool { return r == '/' || unicode.IsControl(r) }) {
-		return ErrMailboxName
+	if err := CheckMailboxName(m.Name); err != nil {
+		return err
 	}
 	// Walk up to the top level. A path that comes back to m would never end.
 	for id := m.ParentID; id != ""; {

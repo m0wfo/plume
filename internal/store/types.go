@@ -57,6 +57,16 @@ type Role string
 // it. It can't be renamed, moved or destroyed.
 const Inbox Role = "inbox"
 
+// Roles that tell mail apps which mailbox to use for what. An account doesn't have
+// to have them.
+const (
+	Drafts  Role = "drafts"
+	Sent    Role = "sent"
+	Archive Role = "archive"
+	Junk    Role = "junk"
+	Trash   Role = "trash"
+)
+
 // MailboxCounts counts a mailbox's emails and threads. Drafts are never unread,
 // and a thread is unread if the mailbox has an unread email of it.
 type MailboxCounts struct{ Emails, UnreadEmails, Threads, UnreadThreads int64 }

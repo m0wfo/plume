@@ -99,6 +99,17 @@ person, and creates an empty mailbox.
 With a `sub`, only that person can ever sign in. Without one, the mailbox goes to the first person who signs in with that address as their
 verified email.
 
+## Folders
+
+A new account has `INBOX`, `Drafts`, `Sent`, `Archive`, `Junk` and `Trash`. They are marked with what they are for, so that mail apps use
+the same ones. All but `INBOX` can be renamed or deleted, and are not created again. plume doesn't sort mail into them by itself.
+
+- Folders can be in other folders, separated by `/`. Creating `Work/2026` also creates `Work`. A folder with others inside can't be deleted.
+- **A message in two folders is one message.** It counts once towards the size limit, and marking it read in one folder marks it read in
+  both. Deleting it from one folder leaves it in the other.
+- Deleting a folder deletes the messages that are in no other folder.
+- Subscriptions belong to the folder, so they go when it is deleted.
+
 ## Signing in
 
 The username is the email address and the password is an app password. plume asks the identity provider about it with
@@ -135,8 +146,8 @@ does not offer `STARTTLS`.
   send it again, and the others don't get it twice. This needs a `Message-ID`, which mail servers add.
 - Messages are stored as they arrive, with `Return-Path` and `Received` headers added. HTML and attachments are neither
   blocked nor treated specially.
-- Clients can read, search, flag and delete mail, and `IDLE` reports new mail at once. The store has folders, but IMAP shows only
-  `INBOX` so far, and refuses `COPY` and `APPEND`.
+- Clients can read, search, flag and delete mail, file it in [folders](#folders), and add drafts and sent mail. `IDLE` reports new mail
+  at once.
 - There is no spam filtering and no SPF, DKIM or DMARC check. SMTP has no `STARTTLS` either, so other servers deliver mail unencrypted.
 
 ## Layout

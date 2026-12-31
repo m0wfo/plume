@@ -458,7 +458,8 @@ type Changes struct {
 
 type EmailUpdate struct {
 	ID               EmailID
-	IfUnchangedSince ModSeq // 0 for no condition
+	IfUnchangedSince ModSeq    // 0 for no condition
+	IfPlaced         Placement // the UID it must have in a mailbox, zero for no condition
 	AddKeywords      []Keyword
 	RemoveKeywords   []Keyword
 	SetKeywords      *[]Keyword
@@ -613,10 +614,17 @@ but Invar indexes every combination of the two, so it would refuse valid message
 ## Rules at the edges
 
 - **Copying to a folder that already has the message** succeeds and returns the UID it has there. Copying a message into its
-  own folder is refused, because a client that then deletes the original would lose the message.
+  own folder is refused, because a client that then deletes the original would lose the message. If the message is marked `\Deleted` in
+  the target folder, copying or moving it there clears the mark.
+- **A message that another client has moved away** is gone from its old folder, even if it has come back since, because it has a new UID.
+  Commands about the old UID don't touch it.
 - **Flags are shared between folders**, apart from `\Deleted`. Marking a message read in one folder marks it read in all.
 - **`INBOX`** always exists and can't be deleted. Renaming it moves its messages to a new folder, as IMAP requires.
 - **A folder with children** can't be deleted. Folder names can't contain `/`.
+- **A new account** has `INBOX`, `Drafts`, `Sent`, `Archive`, `Junk` and `Trash`, each with its role. If apps created their own, each would
+  use other names. All but `INBOX` can be deleted.
+- **If a folder is deleted while a client has it open**, the client is told that all of its messages are gone.
+- **A subscription** is a property of the folder, as in JMAP, and is deleted with it.
 - **`\Recent`** is not supported. IMAP4rev2 removed it.
 
 ## Costs we accept
@@ -648,4 +656,5 @@ but Invar indexes every combination of the two, so it would refuse valid message
 
 1. Reshape `internal/store` around `Account`, with in-memory `MetaStore` and `BlobStore`, and read the list of users.
 2. Add the DocumentDB driver and the S3 driver, and run the same contract tests against every backend.
-3. Add folders, `COPY`, `MOVE` and `APPEND` to IMAP, then JMAP.
+3. Add folders, `COPY`, `MOVE` and `APPEND` to IMAP.
+4. Add JMAP.
