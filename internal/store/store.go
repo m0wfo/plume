@@ -1,174 +1,128 @@
-// Package store keeps mail in memory. It knows nothing about SMTP, IMAP or
-// JMAP, so that any of them can sit in front of it.
+// Package store keeps mail. It knows nothing about SMTP, IMAP or JMAP, so that
+// any of them can sit in front of it. Where the mail is kept is up to a backend.
+//
+// The model is described in decisions/0000-data-model.md.
 package store
 
 import (
+	"context"
 	"errors"
-	"slices"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
 
 var (
+	ErrNoAccount   = errors.New("no such account")
 	ErrNoMailbox   = errors.New("no such mailbox")
-	ErrMailboxFull = errors.New("mailbox full")
+	ErrNoEmail     = errors.New("no such email")
+	ErrConflict    = errors.New("belongs to another account")
+	ErrNotOwner    = errors.New("the account belongs to someone else")
+	ErrAccountFull = errors.New("account full")
+	// ErrChanged means that an email has changed since the caller last saw it.
+	ErrChanged = errors.New("changed in the meantime")
+	// ErrStateTooOld means that the changes since a state are no longer known, so
+	// the client has to start from scratch.
+	ErrStateTooOld = errors.New("state too old")
 )
 
-// Message is a stored message. Messages are handed out by value and share Raw
-// and Flags with the store, so callers must not modify either slice.
-type Message struct {
-	// ID is unique within a mailbox. Later messages always have higher IDs, and
-	// IDs are never reused.
-	ID       uint32
-	Received time.Time
-	Raw      []byte
-	Flags    []string // sorted
+// Backend is where a Store keeps everything.
+type Backend struct {
+	Directory Directory
+	Meta      MetaStore
+	Blobs     BlobStore
 }
 
-// HasFlag reports whether the message has the flag.
-func (m Message) HasFlag(flag string) bool {
-	_, ok := slices.BinarySearch(m.Flags, flag)
-	return ok
-}
-
-// Store holds a fixed set of mailboxes, one for each address.
+// Store finds accounts.
 type Store struct {
-	mu        sync.Mutex // guards the contents of every mailbox
-	mailboxes map[string]*Mailbox
-	quota     int64
+	backend Backend
+	quota   int64
+
+	mu       sync.Mutex
+	accounts map[AccountID]*Account // the open ones
 }
 
-// New creates a store with an empty mailbox for each address. Each mailbox
-// holds at most quota bytes of messages.
-func New(addresses []string, quota int64) *Store {
-	s := &Store{mailboxes: make(map[string]*Mailbox), quota: quota}
-	for _, address := range addresses {
-		s.mailboxes[strings.ToLower(address)] = &Mailbox{
-			mu:       &s.mu,
-			nextID:   1,
-			watchers: make(map[chan struct{}]struct{}),
-		}
+// New creates a store. Each account holds at most quota bytes of raw messages.
+func New(backend Backend, quota int64) *Store {
+	return &Store{backend: backend, quota: quota, accounts: make(map[AccountID]*Account)}
+}
+
+// normalize returns the form of an address that the directory uses.
+func normalize(address string) string { return strings.ToLower(address) }
+
+// ByAddress returns the account that receives mail at an address, ignoring case,
+// or ErrNoAccount.
+func (s *Store) ByAddress(ctx context.Context, address string) (AccountID, error) {
+	entry, err := s.backend.Directory.Find(ctx, normalize(address))
+	return entry.ID, err
+}
+
+// AddAccount creates an account with an address and an INBOX, unless the address
+// has one already. If a login is given, only that user can sign in to it.
+// Repeating it is safe, and completes a call that failed.
+func (s *Store) AddAccount(ctx context.Context, address string, login Login) (AccountID, error) {
+	address = normalize(address)
+	entry, err := s.backend.Directory.Find(ctx, address)
+	if errors.Is(err, ErrNoAccount) {
+		entry = DirectoryEntry{ID: AccountID(newID("a")), Login: login, CreatedAt: time.Now()}
+		err = s.backend.Directory.Add(ctx, address, entry)
+	} else if err == nil && login != (Login{}) {
+		err = s.backend.Directory.Link(ctx, entry.ID, login)
 	}
-	return s
+	if err != nil {
+		return "", fmt.Errorf("account %s: %w", address, err)
+	}
+	account, err := s.Open(ctx, entry.ID)
+	if err != nil {
+		return "", err
+	}
+	return entry.ID, account.init(ctx)
 }
 
-// Mailbox returns the mailbox for an address, ignoring case, or nil if there is
-// none.
-func (s *Store) Mailbox(address string) *Mailbox {
-	return s.mailboxes[strings.ToLower(address)]
+// SignIn returns the account with an address if it belongs to the login. An
+// account that nobody has signed in to goes to the first login whose verified
+// email is the address. From then on only the login counts, because a deleted
+// user's email can be given to someone else.
+//
+// Otherwise the error is ErrNoAccount, ErrNotOwner, or ErrConflict if the login
+// already has another account.
+func (s *Store) SignIn(ctx context.Context, address string, login Login, verifiedEmail string) (AccountID, error) {
+	address = normalize(address)
+	entry, err := s.backend.Directory.Find(ctx, address)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case login.Issuer == "" || login.Subject == "":
+		return "", ErrNotOwner
+	case entry.Login == login:
+		return entry.ID, nil
+	case entry.Login != (Login{}) || normalize(verifiedEmail) != address:
+		return "", ErrNotOwner
+	}
+	return entry.ID, s.backend.Directory.Link(ctx, entry.ID, login)
 }
 
-// Deliver adds a message to the mailbox of every address, or to none of them if
-// it returns an error. The store keeps raw, so the caller must not modify it
-// afterwards.
-func (s *Store) Deliver(addresses []string, raw []byte) error {
+// Open returns an account. Everyone in this process shares it, so that they hear
+// about each other's changes.
+func (s *Store) Open(ctx context.Context, id AccountID) (*Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	var targets []*Mailbox
-	for _, address := range addresses {
-		mbox := s.Mailbox(address)
-		if mbox == nil {
-			return ErrNoMailbox
-		}
-		if mbox.size+int64(len(raw)) > s.quota {
-			return ErrMailboxFull
-		}
-		if !slices.Contains(targets, mbox) {
-			targets = append(targets, mbox)
-		}
+	if account, ok := s.accounts[id]; ok {
+		return account, nil
 	}
-
-	now := time.Now()
-	for _, mbox := range targets {
-		mbox.messages = append(mbox.messages, Message{ID: mbox.nextID, Received: now, Raw: raw})
-		mbox.nextID++
-		mbox.size += int64(len(raw))
-		mbox.notify()
+	db, err := s.backend.Meta.Open(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-	return nil
-}
-
-// Mailbox is a list of messages, oldest first.
-type Mailbox struct {
-	mu       *sync.Mutex
-	messages []Message
-	nextID   uint32
-	size     int64
-	watchers map[chan struct{}]struct{}
-}
-
-// Messages returns the current messages in ID order, and the ID that the next
-// message will get.
-func (m *Mailbox) Messages() (messages []Message, nextID uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.messages), m.nextID
-}
-
-// UpdateFlags replaces the flags of a message with the result of update, which
-// must not modify its argument. It returns the new flags, or false if the
-// message no longer exists.
-func (m *Mailbox) UpdateFlags(id uint32, update func(flags []string) []string) ([]string, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	i, ok := slices.BinarySearchFunc(m.messages, id, func(msg Message, id uint32) int {
-		return int(int64(msg.ID) - int64(id))
-	})
-	if !ok {
-		return nil, false
+	account := &Account{
+		id:       id,
+		db:       db,
+		blobs:    s.backend.Blobs,
+		quota:    s.quota,
+		watchers: make(map[chan struct{}]struct{}),
 	}
-	flags := slices.Clone(update(m.messages[i].Flags))
-	slices.Sort(flags)
-	flags = slices.Compact(flags)
-	if !slices.Equal(flags, m.messages[i].Flags) {
-		m.messages[i].Flags = flags
-		m.notify()
-	}
-	return flags, true
-}
-
-// DeleteFunc removes the messages for which del returns true.
-func (m *Mailbox) DeleteFunc(del func(Message) bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	before := len(m.messages)
-	m.messages = slices.DeleteFunc(m.messages, func(msg Message) bool {
-		if !del(msg) {
-			return false
-		}
-		m.size -= int64(len(msg.Raw))
-		return true
-	})
-	if len(m.messages) != before {
-		m.notify()
-	}
-}
-
-// Watch returns a channel that receives a value after the mailbox changes.
-// Changes that happen before the value is read are merged into one. Call stop
-// when done.
-func (m *Mailbox) Watch() (changes <-chan struct{}, stop func()) {
-	ch := make(chan struct{}, 1)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.watchers[ch] = struct{}{}
-	return ch, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		delete(m.watchers, ch)
-	}
-}
-
-// notify wakes the watchers. m.mu must be held.
-func (m *Mailbox) notify() {
-	for ch := range m.watchers {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
+	s.accounts[id] = account
+	return account, nil
 }

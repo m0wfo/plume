@@ -1,0 +1,622 @@
+package store_test
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math/rand/v2"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/m0wfo/plume/internal/store"
+	"github.com/m0wfo/plume/internal/store/memory"
+)
+
+const alice = "alice@example.com"
+
+func open(t *testing.T, backend store.Backend, quota int64) (*store.Store, *store.Account) {
+	t.Helper()
+	st := store.New(backend, quota)
+	id, err := st.AddAccount(t.Context(), alice, store.Login{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := st.Open(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st, account
+}
+
+func must[T any](t *testing.T) func(T, error) T {
+	return func(v T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func wantErr(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Errorf("got error %v, want %v", err, want)
+	}
+}
+
+func deliver(t *testing.T, a *store.Account, headers ...string) store.Email {
+	t.Helper()
+	return must[store.Email](t)(a.Deliver(t.Context(), delivery(headers...)))
+}
+
+func delivery(headers ...string) store.Delivery {
+	return store.Delivery{
+		Sender:  "bob@example.org",
+		Trace:   []byte("Received: now\r\n"),
+		Message: []byte(strings.Join(headers, "\r\n") + "\r\n\r\nHi\r\n"),
+	}
+}
+
+func mailboxes(t *testing.T, a *store.Account) []store.Mailbox {
+	t.Helper()
+	list, _, err := a.Mailboxes(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+func index(t *testing.T, a *store.Account, id store.MailboxID) []store.IndexEntry {
+	t.Helper()
+	entries, _, err := a.Index(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
+
+func update(t *testing.T, a *store.Account, u store.EmailUpdate) (store.Email, error) {
+	t.Helper()
+	results, err := a.Update(t.Context(), []store.EmailUpdate{u})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return results[0].Email, results[0].Err
+}
+
+func readRaw(t *testing.T, a *store.Account, id store.EmailID) (string, error) {
+	t.Helper()
+	r, err := a.Raw(t.Context(), id)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	raw, err := io.ReadAll(r)
+	return string(raw), err
+}
+
+func TestDeliver(t *testing.T) {
+	_, a := open(t, memory.New(), 1<<20)
+	email := deliver(t, a, "Subject: Hello", "From: Bob <bob@example.org>", "Message-ID: <1@x>")
+	inbox := mailboxes(t, a)[0]
+
+	if inbox.Role != store.Inbox || inbox.Counts != (store.MailboxCounts{Emails: 1, UnreadEmails: 1, Threads: 1, UnreadThreads: 1}) {
+		t.Errorf("INBOX = %+v", inbox)
+	}
+	if email.Envelope.Subject != "Hello" || email.Envelope.From[0] != (store.Address{Name: "Bob", Email: "bob@example.org"}) {
+		t.Errorf("envelope = %+v", email.Envelope)
+	}
+	if want := []store.Placement{{Mailbox: inbox.ID, UID: 1}}; !slices.Equal(email.Placements, want) || inbox.UIDNext != 2 {
+		t.Errorf("placements = %v, next UID %d", email.Placements, inbox.UIDNext)
+	}
+	raw := must[string](t)(readRaw(t, a, email.ID))
+	if !strings.HasPrefix(raw, "Received: now\r\nSubject: Hello\r\n") || int64(len(raw)) != email.Size {
+		t.Errorf("raw = %q, size %d", raw, email.Size)
+	}
+	if !regexp.MustCompile(`^m0[0-9a-hjkmnp-tv-z]{25}$`).MatchString(string(email.ID)) {
+		t.Errorf("ID = %s", email.ID)
+	}
+	stored, _, err := a.Emails(t.Context(), []store.EmailID{"m0", email.ID})
+	if err != nil || len(stored) != 1 || stored[0].Changed != email.Changed || stored[0].Created != email.Created {
+		t.Errorf("stored %+v, %v, want %+v", stored, err, email)
+	}
+}
+
+func TestRepeatedDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, a := open(t, memory.New(), 1<<20)
+		first := deliver(t, a, "Message-ID: <1@x>")
+		if again := deliver(t, a, "Message-ID: <1@x>"); again.ID != first.ID {
+			t.Error("a repeat was stored again")
+		}
+		inbox := first.Placements[0].Mailbox
+		if _, err := update(t, a, store.EmailUpdate{ID: first.ID, RemoveFrom: []store.MailboxID{inbox}}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(7*24*time.Hour - 1)
+		deliver(t, a, "Message-ID: <1@x>")
+		if n := len(index(t, a, inbox)); n != 0 {
+			t.Error("a repeat brought back a destroyed email")
+		}
+		time.Sleep(1)
+		deliver(t, a, "Message-ID: <1@x>")
+		deliver(t, a, "Subject: Backup failed")
+		deliver(t, a, "Subject: Backup failed")
+		if n := len(index(t, a, inbox)); n != 3 {
+			t.Errorf("got %d emails, want 3", n)
+		}
+	})
+}
+
+func TestQuota(t *testing.T) {
+	backend := memory.New()
+	size := int64(len(delivery("Subject: 1").Message) + len(delivery().Trace))
+	_, a := open(t, backend, 2*size)
+	first := deliver(t, a, "Subject: 1")
+	deliver(t, a, "Subject: 2")
+	_, err := a.Deliver(t.Context(), delivery("Subject: 3"))
+	wantErr(t, err, store.ErrAccountFull)
+	if _, err := update(t, a, store.EmailUpdate{ID: first.ID, RemoveFrom: []store.MailboxID{first.Placements[0].Mailbox}}); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, a, "Subject: 3")
+}
+
+func TestThreads(t *testing.T) {
+	_, a := open(t, memory.New(), 1<<20)
+	lunch := deliver(t, a, "Message-ID: <1@x>", "Subject: Lunch")
+	other := deliver(t, a, "Message-ID: <2@x>", "Subject: Lunch")
+	if lunch.Thread == other.Thread {
+		t.Error("the subject alone made a thread")
+	}
+	for name, tt := range map[string]struct {
+		headers []string
+		want    store.ThreadID
+	}{
+		"reply":         {[]string{"Message-ID: <3@x>", "In-Reply-To: <1@x>", "Subject: RE: Re[2]:  lunch"}, lunch.Thread},
+		"references":    {[]string{"Message-ID: <4@x>", "References: <0@x>\r\n <2@x>", "Subject: Fwd: Lunch"}, other.Thread},
+		"oldest of two": {[]string{"References: <2@x> <1@x>", "Subject: Lunch"}, lunch.Thread},
+	} {
+		if email := deliver(t, a, tt.headers...); email.Thread != tt.want {
+			t.Errorf("%s: thread %s, want %s", name, email.Thread, tt.want)
+		}
+	}
+	if email := deliver(t, a, "In-Reply-To: <1@x>", "Subject: Dinner"); email.Thread == lunch.Thread {
+		t.Error("a new subject did not start a new thread")
+	}
+}
+
+func TestUpdate(t *testing.T) {
+	_, a := open(t, memory.New(), 1<<20)
+	email := deliver(t, a, "Subject: 1")
+	inbox := email.Placements[0].Mailbox
+	work := must[store.Mailbox](t)(a.CreateMailbox(t.Context(), store.NewMailbox{Name: "Work"}))
+
+	email = must[store.Email](t)(update(t, a, store.EmailUpdate{ID: email.ID, AddKeywords: []store.Keyword{"$Seen", "b", "B"}, AddTo: []store.MailboxID{work.ID}}))
+	if !slices.Equal(email.Keywords, []store.Keyword{"$seen", "b"}) || len(email.Placements) != 2 {
+		t.Errorf("email = %+v", email)
+	}
+	before := must[store.State](t)(a.State(t.Context()))
+	same := must[store.Email](t)(update(t, a, store.EmailUpdate{ID: email.ID, AddKeywords: []store.Keyword{"b"}, AddTo: []store.MailboxID{work.ID}}))
+	if after := must[store.State](t)(a.State(t.Context())); after != before || same.Changed != email.Changed {
+		t.Errorf("an update that changed nothing led from %v to %v", before, after)
+	}
+
+	// Refused updates change nothing.
+	_, err := update(t, a, store.EmailUpdate{ID: email.ID, IfUnchangedSince: email.Changed - 1, AddKeywords: []store.Keyword{"c"}})
+	wantErr(t, err, store.ErrChanged)
+	_, err = update(t, a, store.EmailUpdate{ID: email.ID, AddKeywords: []store.Keyword{"c"}, AddTo: []store.MailboxID{work.ID, "f0"}})
+	wantErr(t, err, store.ErrNoMailbox)
+	_, err = update(t, a, store.EmailUpdate{ID: "m0"})
+	wantErr(t, err, store.ErrNoEmail)
+	if after := must[store.State](t)(a.State(t.Context())); after != before {
+		t.Error("a refused update changed something")
+	}
+
+	// \Deleted belongs to one mailbox, and Expunge respects a change of mind.
+	email = must[store.Email](t)(update(t, a, store.EmailUpdate{ID: email.ID, SetDeleted: map[store.MailboxID]bool{inbox: true}}))
+	if err := a.Expunge(t.Context(), work.ID, []store.EmailID{email.ID, "m0"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(index(t, a, inbox)) != 1 || len(index(t, a, work.ID)) != 1 {
+		t.Error("Expunge removed an email that is not marked there")
+	}
+	if err := a.Expunge(t.Context(), inbox, []store.EmailID{email.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if len(index(t, a, inbox)) != 0 || len(index(t, a, work.ID)) != 1 {
+		t.Error("Expunge must remove the email from INBOX only")
+	}
+}
+
+func TestMailboxRules(t *testing.T) {
+	_, a := open(t, memory.New(), 1<<20)
+	ctx := t.Context()
+	inbox := mailboxes(t, a)[0]
+	create := func(name string, parent store.MailboxID) (store.Mailbox, error) {
+		return a.CreateMailbox(ctx, store.NewMailbox{Name: name, ParentID: parent})
+	}
+	work := must[store.Mailbox](t)(create("Work", ""))
+	invoices := must[store.Mailbox](t)(create("Invoices", work.ID))
+	must[store.Mailbox](t)(create("Work", work.ID))
+	must[store.Mailbox](t)(create("Inbox", work.ID))
+	if work.UIDValidity <= inbox.UIDValidity || invoices.UIDValidity <= work.UIDValidity {
+		t.Error("UIDVALIDITY does not go up")
+	}
+	for _, tt := range []struct {
+		name   string
+		parent store.MailboxID
+		want   error
+	}{
+		{"Work", "", store.ErrMailboxExists},
+		{"inbox", "", store.ErrMailboxExists},
+		{"", "", store.ErrMailboxName},
+		{"a/b", "", store.ErrMailboxName},
+		{"a\nb", "", store.ErrMailboxName},
+		{"\xff", "", store.ErrMailboxName},
+		{"x", "f0", store.ErrMailboxParent},
+	} {
+		_, err := create(tt.name, tt.parent)
+		wantErr(t, err, tt.want)
+	}
+
+	name := "Jobs"
+	renamed := must[store.Mailbox](t)(a.UpdateMailbox(ctx, work.ID, store.MailboxUpdate{Name: &name}))
+	if renamed.Name != name || renamed.UIDValidity != work.UIDValidity {
+		t.Errorf("renamed to %+v", renamed)
+	}
+	_, err := a.UpdateMailbox(ctx, work.ID, store.MailboxUpdate{ParentID: &invoices.ID})
+	wantErr(t, err, store.ErrMailboxParent)
+	_, err = a.UpdateMailbox(ctx, inbox.ID, store.MailboxUpdate{Name: &name})
+	wantErr(t, err, store.ErrMailboxInbox)
+
+	wantErr(t, a.DestroyMailbox(ctx, inbox.ID, true), store.ErrMailboxInbox)
+	wantErr(t, a.DestroyMailbox(ctx, work.ID, true), store.ErrMailboxChildren)
+	email := deliver(t, a, "Subject: 1")
+	must[store.Email](t)(update(t, a, store.EmailUpdate{ID: email.ID, AddTo: []store.MailboxID{invoices.ID}}))
+	wantErr(t, a.DestroyMailbox(ctx, invoices.ID, false), store.ErrMailboxEmails)
+	wantErr(t, a.DestroyMailbox(ctx, invoices.ID, true), nil)
+	if len(index(t, a, inbox.ID)) != 1 {
+		t.Error("the email was destroyed, although it is also in INBOX")
+	}
+	again := must[store.Mailbox](t)(create("Invoices", work.ID))
+	if again.UIDValidity <= invoices.UIDValidity {
+		t.Error("a new mailbox with an old name has an old UIDVALIDITY")
+	}
+}
+
+func TestCleanUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, a := open(t, memory.New(), 1<<20)
+		start := must[store.State](t)(a.State(t.Context()))
+		kept := deliver(t, a, "Subject: 1")
+		known := must[store.State](t)(a.State(t.Context()))
+		gone := deliver(t, a, "Subject: 2")
+		inbox := gone.Placements[0].Mailbox
+		must[store.Email](t)(update(t, a, store.EmailUpdate{ID: gone.ID, RemoveFrom: []store.MailboxID{inbox}}))
+		latest := must[store.State](t)(a.State(t.Context()))
+		cleanUp := func() {
+			t.Helper()
+			if err := st.CleanUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		time.Sleep(24 * time.Hour)
+		cleanUp()
+		must[string](t)(readRaw(t, a, gone.ID))
+		time.Sleep(1)
+		cleanUp()
+		_, err := readRaw(t, a, gone.ID)
+		wantErr(t, err, store.ErrNoEmail)
+		must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), start, 10))
+
+		time.Sleep(29 * 24 * time.Hour)
+		cleanUp()
+		_, err = a.EmailChanges(t.Context(), known, 10)
+		wantErr(t, err, store.ErrStateTooOld)
+		must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), latest, 10))
+		must[string](t)(readRaw(t, a, kept.ID))
+
+		latest.History = "other"
+		_, err = a.EmailChanges(t.Context(), latest, 10)
+		wantErr(t, err, store.ErrStateTooOld)
+	})
+}
+
+func TestSignIn(t *testing.T) {
+	st := store.New(memory.New(), 1<<20)
+	ctx := t.Context()
+	login := func(sub string) store.Login { return store.Login{Issuer: "https://id", Subject: sub} }
+	a := must[store.AccountID](t)(st.AddAccount(ctx, "A@x", store.Login{}))
+	b := must[store.AccountID](t)(st.AddAccount(ctx, "b@x", login("b")))
+	if again := must[store.AccountID](t)(st.AddAccount(ctx, "a@x", store.Login{})); again != a {
+		t.Error("adding an account again made another one")
+	}
+	_, err := st.AddAccount(ctx, "c@x", login("b"))
+	wantErr(t, err, store.ErrConflict)
+
+	for _, tt := range []struct {
+		address, sub, email string
+		want                store.AccountID
+		err                 error
+	}{
+		{"a@x", "a", "", "", store.ErrNotOwner},
+		{"a@x", "", "a@x", "", store.ErrNotOwner},
+		{"a@x", "b", "a@x", "", store.ErrConflict},
+		{"a@x", "a", "A@X", a, nil},
+		{"a@x", "a", "new@x", a, nil},
+		{"a@x", "a2", "a@x", "", store.ErrNotOwner},
+		{"b@x", "b2", "b@x", "", store.ErrNotOwner},
+		{"B@x", "b", "", b, nil},
+		{"c@x", "c", "c@x", "", store.ErrNoAccount},
+	} {
+		id, err := st.SignIn(ctx, tt.address, login(tt.sub), tt.email)
+		if !errors.Is(err, tt.err) || err == nil && id != tt.want {
+			t.Errorf("%+v: got %s, %v", tt, id, err)
+		}
+	}
+}
+
+// failingMeta makes transactions fail at the very end.
+type failingMeta struct {
+	store.MetaStore
+	fail bool
+}
+
+type failingDB struct {
+	store.MetaDB
+	meta *failingMeta
+}
+
+var errBroken = errors.New("broken")
+
+func (f *failingMeta) Open(ctx context.Context, id store.AccountID) (store.MetaDB, error) {
+	db, err := f.MetaStore.Open(ctx, id)
+	return failingDB{db, f}, err
+}
+
+func (db failingDB) Update(ctx context.Context, fn func(store.MetaTx) error) error {
+	return db.MetaDB.Update(ctx, func(tx store.MetaTx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if db.meta.fail {
+			return errBroken
+		}
+		return nil
+	})
+}
+
+func TestFailedWriteChangesNothing(t *testing.T) {
+	backend := memory.New()
+	meta := &failingMeta{MetaStore: backend.Meta}
+	backend.Meta = meta
+	_, a := open(t, backend, 1<<20)
+	email := deliver(t, a, "Message-ID: <1@x>")
+	inbox := email.Placements[0].Mailbox
+	before := snapshot(t, a)
+	changed, stop := a.Watch()
+	defer stop()
+
+	meta.fail = true
+	_, err := a.Deliver(t.Context(), delivery("Message-ID: <2@x>", "References: <1@x>"))
+	wantErr(t, err, errBroken)
+	results, err := a.Update(t.Context(), []store.EmailUpdate{{ID: email.ID, RemoveFrom: []store.MailboxID{inbox}}})
+	wantErr(t, err, errBroken)
+	wantErr(t, results[0].Err, errBroken)
+	if after := snapshot(t, a); after != before {
+		t.Errorf("got %s, want %s", after, before)
+	}
+	select {
+	case <-changed:
+		t.Error("watchers were told about a change")
+	default:
+	}
+
+	meta.fail = false
+	deliver(t, a, "Message-ID: <2@x>", "References: <1@x>")
+	<-changed
+	if c := mailboxes(t, a)[0].Counts; c.Emails != 2 || c.Threads != 1 {
+		t.Errorf("counts = %+v", c)
+	}
+}
+
+// snapshot describes everything in an account.
+func snapshot(t *testing.T, a *store.Account) string {
+	t.Helper()
+	var b strings.Builder
+	list, state, err := a.Mailboxes(t.Context())
+	fmt.Fprint(&b, state, err)
+	for _, m := range list {
+		fmt.Fprintf(&b, "\n%+v %+v", m, index(t, a, m.ID))
+	}
+	return b.String()
+}
+
+func TestConcurrentWriters(t *testing.T) {
+	_, a := open(t, memory.New(), 1<<20)
+	inbox := mailboxes(t, a)[0].ID
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 25 {
+				email, err := a.Deliver(t.Context(), delivery("Subject: x"))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := a.Update(t.Context(), []store.EmailUpdate{{ID: email.ID, AddKeywords: []store.Keyword{store.Seen}}}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 100 {
+			index(t, a, inbox)
+		}
+	})
+	wg.Wait()
+	for i, entry := range index(t, a, inbox) {
+		if entry.UID != store.UID(i+1) {
+			t.Fatalf("entry %d has UID %d", i, entry.UID)
+		}
+	}
+	if c := mailboxes(t, a)[0].Counts; c != (store.MailboxCounts{Emails: 100, Threads: 100}) {
+		t.Errorf("counts = %+v", c)
+	}
+}
+
+// TestRandomChanges makes random changes, and checks after each one that the
+// counts are right, that UIDs only go up, and that a client that follows the
+// changes ends up with the same mail.
+func TestRandomChanges(t *testing.T) {
+	seed := rand.Uint64()
+	t.Logf("seed %d", seed)
+	rng := rand.New(rand.NewPCG(seed, 0))
+	ctx := t.Context()
+	_, a := open(t, memory.New(), 1<<30)
+
+	state := must[store.State](t)(a.State(ctx))
+	knownEmails := make(map[store.EmailID]store.Email)
+	knownMailboxes := map[store.MailboxID]store.Mailbox{mailboxes(t, a)[0].ID: mailboxes(t, a)[0]}
+	lastUID := make(map[store.MailboxID]store.UID)
+	uidOwner := make(map[string]store.EmailID)
+	pick := func() store.MailboxID {
+		list := mailboxes(t, a)
+		return list[rng.IntN(len(list))].ID
+	}
+
+	for step := range 1500 {
+		var ids []store.EmailID
+		for _, entry := range index(t, a, pick()) {
+			if rng.IntN(4) == 0 {
+				ids = append(ids, entry.ID)
+			}
+		}
+		switch n := rng.IntN(20); {
+		case n < 8:
+			deliver(t, a, fmt.Sprintf("Message-ID: <%d@x>", step), fmt.Sprintf("References: <%d@x>", rng.IntN(step+1)))
+		case n < 10:
+			_, err := a.CreateMailbox(ctx, store.NewMailbox{Name: fmt.Sprint(rng.IntN(6))})
+			if err != nil && !errors.Is(err, store.ErrMailboxExists) {
+				t.Fatal(err)
+			}
+		case n == 10:
+			if err := a.DestroyMailbox(ctx, pick(), true); err != nil && !errors.Is(err, store.ErrMailboxInbox) {
+				t.Fatal(err)
+			}
+		default:
+			keywords := []store.Keyword{store.Seen, store.Draft, "x"}
+			updates := make([]store.EmailUpdate, len(ids))
+			for i, id := range ids {
+				updates[i].ID = id
+				switch rng.IntN(4) {
+				case 0:
+					updates[i].AddKeywords = keywords[rng.IntN(3):]
+				case 1:
+					updates[i].RemoveKeywords = keywords[rng.IntN(3):]
+				case 2:
+					updates[i].AddTo = []store.MailboxID{pick()}
+				case 3:
+					updates[i].RemoveFrom = []store.MailboxID{pick()}
+				}
+			}
+			if _, err := a.Update(ctx, updates); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Follow the changes, a few at a time.
+		target := must[store.State](t)(a.State(ctx))
+		for from := state; ; {
+			c := must[store.Changes[store.EmailID]](t)(a.EmailChanges(ctx, from, 3))
+			emails, _, err := a.Emails(ctx, slices.Concat(c.Created, c.Updated))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, email := range emails {
+				knownEmails[email.ID] = email
+			}
+			for _, id := range c.Destroyed {
+				delete(knownEmails, id)
+			}
+			if from = c.New; !c.More {
+				if from != target {
+					t.Fatalf("changes led to %v, want %v", from, target)
+				}
+				break
+			}
+		}
+		c := must[store.Changes[store.MailboxID]](t)(a.MailboxChanges(ctx, state, 100))
+		current := make(map[store.MailboxID]store.Mailbox)
+		for _, m := range mailboxes(t, a) {
+			current[m.ID] = m
+			if slices.Contains(c.Created, m.ID) || slices.Contains(c.Updated, m.ID) {
+				knownMailboxes[m.ID] = m
+			}
+		}
+		for _, id := range c.Destroyed {
+			delete(knownMailboxes, id)
+		}
+		if !maps.Equal(knownMailboxes, current) {
+			t.Fatalf("step %d: a client has mailboxes %v, want %v", step, knownMailboxes, current)
+		}
+		state = target
+
+		// Compare each mailbox with what the client worked out.
+		placements := 0
+		for id, m := range current {
+			var want store.MailboxCounts
+			threads, unread := make(map[store.ThreadID]bool), make(map[store.ThreadID]bool)
+			for _, entry := range index(t, a, id) {
+				email, ok := knownEmails[entry.ID]
+				if !ok || email.Changed != entry.Changed || !slices.Equal(email.Keywords, entry.Keywords) {
+					t.Fatalf("step %d: the client has %+v, want %+v", step, email, entry)
+				}
+				placements++
+				want.Emails++
+				threads[email.Thread] = true
+				if !slices.Contains(email.Keywords, store.Seen) && !slices.Contains(email.Keywords, store.Draft) {
+					want.UnreadEmails++
+					unread[email.Thread] = true
+				}
+
+				key := fmt.Sprint(id, entry.UID)
+				if owner := cmp.Or(uidOwner[key], email.ID); owner != email.ID {
+					t.Fatalf("step %d: UID %d was used twice", step, entry.UID)
+				} else if uidOwner[key] == "" && entry.UID <= lastUID[id] {
+					t.Fatalf("step %d: UID %d came after %d", step, entry.UID, lastUID[id])
+				}
+				uidOwner[key] = email.ID
+			}
+			lastUID[id] = m.UIDNext - 1
+			want.Threads, want.UnreadThreads = int64(len(threads)), int64(len(unread))
+			if m.Counts != want {
+				t.Fatalf("step %d: counts of %s are %+v, want %+v", step, m.Name, m.Counts, want)
+			}
+		}
+		for _, email := range knownEmails {
+			placements -= len(email.Placements)
+			if len(email.Placements) == 0 {
+				t.Fatalf("step %d: %s is in no mailbox", step, email.ID)
+			}
+		}
+		if placements != 0 {
+			t.Fatalf("step %d: emails and mailboxes disagree", step)
+		}
+	}
+	if len(knownEmails) == 0 {
+		t.Error("no emails were left to check")
+	}
+}
