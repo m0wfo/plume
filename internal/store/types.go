@@ -99,6 +99,10 @@ type Envelope struct {
 	SentAt                             time.Time
 	From, Sender, ReplyTo, To, CC, BCC []Address
 	MessageID, InReplyTo, References   []string // without angle brackets
+
+	// TooLarge means that the other fields are empty, because they would take too
+	// much space. They can still be read from the raw message.
+	TooLarge bool
 }
 
 type Address struct{ Name, Email string }

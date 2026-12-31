@@ -58,12 +58,12 @@ and Invar can share one `MetaStore` driver, and tests get an in-memory one.
 
 | Collection | Fields |
 | --- | --- |
-| `accounts` | `_id` (account ID), `login` (issuer and subject, unique), `database`, `cluster`, `blobPrefix`, `status`, `createdAt` |
+| `accounts` | `_id` (account ID), `issuer`, `subject`, `loginKey` (both of them, unique), `disabled`, `createdAt` |
 | `addresses` | `_id` (normalised address), `accountId` (indexed) |
 
-People's names, folder names, message counts, storage used and last login all stay in the account's own database. `cluster`
-names an entry in plume's configuration, so no connection secrets are stored here. It also lets one account move to Invar
-while the rest stay on DocumentDB.
+People's names, folder names, message counts, storage used and last login all stay in the account's own database. For now, the
+account ID gives the name of its database and the prefix of its objects. A `cluster` field can be added when the first account moves
+to Invar while the rest stay on DocumentDB. It would name an entry in plume's configuration, so that no connection secrets are stored here.
 
 **Creating databases is not plume's job.** plume uses a database that already exists, and creates only the collections and indexes
 inside it. How Invar routes plume to a tenant's database is left open. For now, plume shares one driver client per cluster and picks
@@ -247,6 +247,7 @@ Each account's database has four collections. Comments mark fields that aren't o
   modSeq: NumberLong(4182),       // the last change
   changesFloor: NumberLong(900),  // changes up to here have been forgotten
   lastUidValidity: NumberLong(1798631261),
+  transactions: NumberLong(977),  // every transaction starts by raising this
   usedBytes: NumberLong(73400320)
 }
 ```
@@ -300,12 +301,13 @@ Each account's database has four collections. Comments mark fields that aren't o
 - `structure` holds the byte range of each part, so opening one attachment doesn't download the whole message.
 - Parsed fields have size limits. A message that exceeds them is marked, and read from its raw form instead.
 
-**Deleted emails** shrink to a marker, in place: `_id`, `threadId`, `uidKeys`, `deliveryKey`, `createdModSeq`, `modSeq`,
-`destroyedAt`, and `blobId` until the object is gone. No subject, address or preview is kept. A deleted mailbox does the same.
+**Deleted emails** shrink to a marker, in place: `_id`, `threadId`, `uidKeys`, `deliveryKey`, `size`, `receivedAt`, `createdModSeq`,
+`modSeq`, `destroyedAt`, and `blobId` until the object is gone. No subject, address or preview is kept. A deleted mailbox does the same.
 Markers go after 30 days, the period for which
 [JMAP asks servers to remember changes](https://datatracker.ietf.org/doc/html/rfc8620#section-5.2).
 
-**`blobs`** tracks each stored object, including JMAP uploads that no email uses yet:
+**`blobs`** will track each stored object, including JMAP uploads that no email uses yet. It comes with JMAP uploads. Until then, every
+object belongs to an email, and the email's `blobId` is enough:
 
 ```js
 { _id: "b01kdq…", v: 1, size: NumberLong(48211), sha256: BinData(0, "…"), encoding: "identity",
@@ -326,8 +328,8 @@ Markers go after 30 days, the period for which
 
 The unique indexes on `modSeq` and `uidKeys` are a safety net. Transactions already prevent duplicates, but if a bug breaks
 that, the write fails instead of corrupting the mailbox.
-A deleted mailbox sets `nameKey` to `#` and its ID, and a deleted email keeps `uidKeys`, because an empty value would
-collide with other empty ones.
+A deleted mailbox sets `nameKey` to `#` and its ID, and a deleted email does the same with `uidKeys`, because an empty value would
+collide with other empty ones. An account without a login does it with `loginKey`.
 
 ### Go types
 
@@ -505,8 +507,8 @@ type EmailUpdate struct {
 
 ## How a write works
 
-Every change to an account is one transaction, and its **first statement adds to the account's `modSeq`**. That one rule does
-most of the work:
+Every change to an account is one transaction, and its **first statement adds to the account's `transactions` counter**. That one
+rule does most of the work:
 
 ```mermaid
 sequenceDiagram
@@ -516,7 +518,7 @@ sequenceDiagram
   participant D as Account's database
   S->>P: Deliver
   P->>O: put raw message
-  P->>D: begin, add 2 to modSeq
+  P->>D: begin, add 1 to transactions
   Note over D: other writers wait
   P->>D: read mailbox, get UID 57
   P->>D: insert email and blob record
@@ -535,11 +537,17 @@ sequenceDiagram
 - **A crash leaves nothing half done.** The transaction rolls back. At worst, an unused object is left for clean-up.
 - **A conflict is retried** by plume, from the start of the transaction. DocumentDB gives up waiting for a locked document after
   20 ms and returns `WriteConflict` without the label that makes the Go driver retry by itself.
-- **An unclear commit is retried** too, as the Mongo API allows. If that still gives no answer, `Deliver` checks `deliveryKey`.
+- **An unclear commit is sent again**, as the Mongo API allows, but the transaction is never run again. If there is still no answer, the
+  caller gets an error. The sender then delivers the message again, and `deliveryKey` recognises it.
+- **A process that dies in the middle of a transaction** leaves the account locked until DocumentDB gives up on it, after 30 seconds.
+  Others wait up to 45 seconds for the lock.
 - **Transactions stay small.** Object storage is never touched inside one, and changes to many emails are split into batches.
 
 This rule was tested on DocumentDB 1.2-0. Three clients with four writers each made 180 deliveries to one mailbox at about 300 a
 second. No UID or count was wrong, and a reader syncing at the same time missed nothing.
+
+Crash recovery was tested on DocumentDB 1.3-0: with plume processes killed while they wrote to one account, with commit replies lost, and
+with the database itself killed. No confirmed message was lost or stored twice.
 
 ### New mail in other processes
 
@@ -574,8 +582,8 @@ type BlobStore interface {
 from object storage. Lists, flags, threads and envelopes never touch object storage.
 
 Clean-up can run in any process. It deletes the object of an email destroyed more than 24 hours ago, unless another email uses it. It also removes
-expired uploads, and objects older than a day that have no blob record. It removes the blob record in a transaction before it
-deletes the object, so no new email can start using an object that is about to go. Deleting an account empties its database and its
+expired uploads, and objects older than a day that no email uses. A new email always brings a new object, so nothing can start using one that is about
+to go. When there are uploads, it has to remove the blob record in a transaction first. Deleting an account empties its database and its
 prefix.
 
 ## Rules for the database

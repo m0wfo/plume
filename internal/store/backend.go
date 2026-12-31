@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"io"
+	"iter"
 	"time"
 )
 
@@ -16,20 +17,27 @@ type Directory interface {
 	// Find returns the account that receives mail at a normalised address, or
 	// ErrNoAccount.
 	Find(ctx context.Context, address string) (DirectoryEntry, error)
+	// FindLogin returns the account of a login, or ErrNoAccount.
+	FindLogin(ctx context.Context, login Login) (DirectoryEntry, error)
 	// Add saves a new account and its address. It returns ErrConflict, and saves
 	// nothing, if the address or the login belongs to another account.
 	Add(ctx context.Context, address string, entry DirectoryEntry) error
 	// Link sets the login of an account that has none. It returns ErrConflict if
 	// it has another one, or if the login belongs to another account.
 	Link(ctx context.Context, id AccountID, login Login) error
-	// List returns the IDs of all accounts.
-	List(ctx context.Context) ([]AccountID, error)
+	// Move gives an account another address instead of the one it has. It returns
+	// ErrConflict if the address belongs to another account.
+	Move(ctx context.Context, id AccountID, address string) error
+	SetDisabled(ctx context.Context, id AccountID, disabled bool) error
+	// List returns all accounts, including the disabled ones.
+	List(ctx context.Context) ([]DirectoryEntry, error)
 }
 
 type DirectoryEntry struct {
 	ID        AccountID
-	Login     Login // zero until someone has signed in
-	CreatedAt time.Time
+	Login     Login     // zero until someone has signed in
+	Disabled  bool      // keeps its mail, but nobody can use it
+	CreatedAt time.Time // in whole milliseconds, like all times here
 }
 
 // MetaStore keeps everything about mail except the raw messages, in a separate
@@ -44,7 +52,9 @@ type MetaDB interface {
 	// Update runs fn in a transaction, which is rolled back if fn returns an
 	// error. Transactions on one account must take turns. They have to begin by
 	// writing to the account's record, so that the database orders them. If one
-	// conflicts, Update runs fn again from the start.
+	// conflicts, Update runs fn again from the start. It must not do that if the
+	// transaction may have been committed, such as when the connection broke during
+	// the commit. Then it returns an error, although the change may have been made.
 	Update(ctx context.Context, fn func(tx MetaTx) error) error
 }
 
@@ -65,6 +75,9 @@ type MetaReader interface {
 	EmailsByThreadKey(ctx context.Context, keys []string) ([]EmailRecord, error)
 	// EmailsByDeliveryKey includes destroyed emails.
 	EmailsByDeliveryKey(ctx context.Context, key string) ([]EmailRecord, error)
+	// EmailsByBlob returns the emails that have one of the blobs, including
+	// destroyed ones.
+	EmailsByBlob(ctx context.Context, ids []BlobID) ([]EmailRecord, error)
 	// EmailsChangedAfter returns the first emails that changed after a change, in
 	// order, including destroyed ones.
 	EmailsChangedAfter(ctx context.Context, since ModSeq, limit int) ([]EmailRecord, error)
@@ -115,4 +128,12 @@ type BlobStore interface {
 	Get(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 	// Delete succeeds if there is no such blob.
 	Delete(ctx context.Context, key string) error
+	// List returns the blobs whose keys begin with a prefix. Blobs may be deleted
+	// in the meantime.
+	List(ctx context.Context, prefix string) iter.Seq2[BlobInfo, error]
+}
+
+type BlobInfo struct {
+	Key        string
+	ModifiedAt time.Time
 }

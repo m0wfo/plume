@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"io"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +22,7 @@ const (
 // counters right.
 type txn struct {
 	tx        MetaTx
+	now       time.Time
 	account   AccountRecord
 	mailboxes []*MailboxRecord   // including the destroyed ones
 	changed   map[MailboxID]bool // the mailboxes to save at the end
@@ -41,7 +41,7 @@ func (a *Account) write(ctx context.Context, fn func(t *txn) error) error {
 		if err != nil {
 			return err
 		}
-		t := &txn{tx: tx, account: before, changed: make(map[MailboxID]bool)}
+		t := &txn{tx: tx, now: a.now(), account: before, changed: make(map[MailboxID]bool)}
 		for i := range records {
 			t.mailboxes = append(t.mailboxes, &records[i])
 		}
@@ -156,8 +156,8 @@ func (a *Account) Deliver(ctx context.Context, d Delivery) (Email, error) {
 			ID:         EmailID(newID("m")),
 			Blob:       BlobID(newID("b")),
 			Size:       int64(len(d.Trace) + len(d.Message)),
-			ReceivedAt: time.Now(),
-			Envelope:   envelope,
+			ReceivedAt: a.now(),
+			Envelope:   envelope.limit(),
 		},
 		ThreadKeys:    threadKeys(envelope),
 		ThreadSubject: threadSubject(envelope.Subject),
@@ -168,8 +168,8 @@ func (a *Account) Deliver(ctx context.Context, d Delivery) (Email, error) {
 
 	// The raw message goes first, so that no email ever lacks one.
 	key := a.blobKey(base.Blob)
-	raw := io.MultiReader(bytes.NewReader(d.Trace), bytes.NewReader(d.Message))
-	if err := a.blobs.Put(ctx, key, raw, base.Size); err != nil {
+	raw := slices.Concat(d.Trace, d.Message)
+	if err := a.blobs.Put(ctx, key, bytes.NewReader(raw), base.Size); err != nil {
 		return Email{}, err
 	}
 	var result Email
@@ -388,7 +388,7 @@ func (t *txn) destroy(ctx context.Context, old EmailRecord) error {
 			Created:    old.Created,
 		},
 		DeliveryKey: old.DeliveryKey,
-		DestroyedAt: time.Now(),
+		DestroyedAt: t.now,
 	})
 }
 

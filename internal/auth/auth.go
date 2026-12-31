@@ -142,9 +142,9 @@ func checkURL(s string) error {
 func (c *Checker) Check(ctx context.Context, address, password string, from netip.Addr) (id store.AccountID, again time.Time, err error) {
 	// Don't ask the identity provider if the answer can't matter.
 	_, err = c.accounts.ByAddress(ctx, address)
-	if errors.Is(err, store.ErrNoAccount) || password == "" {
+	if errors.Is(err, store.ErrNoAccount) || errors.Is(err, store.ErrDisabled) || password == "" {
 		// Leave the address out, in case someone swapped it with the password.
-		c.log.Info("sign-in refused", "from", from, "reason", "no such account, or no password")
+		c.log.Info("sign-in refused", "from", from, "reason", "no such account, a disabled one, or no password")
 		return "", time.Time{}, ErrRefused
 	} else if err != nil {
 		c.log.Error("can't look up an account", "err", err)
@@ -166,6 +166,8 @@ func (c *Checker) Check(ctx context.Context, address, password string, from neti
 			return id, ans.askAgain, nil
 		case errors.Is(err, store.ErrNoAccount), errors.Is(err, store.ErrNotOwner):
 			refusal = "the app password belongs to someone else"
+		case errors.Is(err, store.ErrDisabled):
+			refusal = "the account is disabled"
 		case errors.Is(err, store.ErrConflict):
 			refusal = "this person already has another account, or someone else has just signed in to this one"
 		default:

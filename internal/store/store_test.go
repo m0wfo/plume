@@ -13,18 +13,22 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/m0wfo/plume/internal/store"
-	"github.com/m0wfo/plume/internal/store/memory"
 )
 
 const alice = "alice@example.com"
 
 func open(t *testing.T, backend store.Backend, quota int64) (*store.Store, *store.Account) {
 	t.Helper()
+	return openAt(t, backend, quota, newClock())
+}
+
+func openAt(t *testing.T, backend store.Backend, quota int64, clock *clock) (*store.Store, *store.Account) {
+	t.Helper()
 	st := store.New(backend, quota)
+	st.SetClock(clock.now)
 	id, err := st.AddAccount(t.Context(), alice, store.Login{})
 	if err != nil {
 		t.Fatal(err)
@@ -104,8 +108,10 @@ func readRaw(t *testing.T, a *store.Account, id store.EmailID) (string, error) {
 	return string(raw), err
 }
 
-func TestDeliver(t *testing.T) {
-	_, a := open(t, memory.New(), 1<<20)
+func TestDeliver(t *testing.T) { eachBackend(t, testDeliver) }
+
+func testDeliver(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
 	email := deliver(t, a, "Subject: Hello", "From: Bob <bob@example.org>", "Message-ID: <1@x>")
 	inbox := mailboxes(t, a)[0]
 
@@ -131,34 +137,36 @@ func TestDeliver(t *testing.T) {
 	}
 }
 
-func TestRepeatedDelivery(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		_, a := open(t, memory.New(), 1<<20)
-		first := deliver(t, a, "Message-ID: <1@x>")
-		if again := deliver(t, a, "Message-ID: <1@x>"); again.ID != first.ID {
-			t.Error("a repeat was stored again")
-		}
-		inbox := first.Placements[0].Mailbox
-		if _, err := update(t, a, store.EmailUpdate{ID: first.ID, RemoveFrom: []store.MailboxID{inbox}}); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(7*24*time.Hour - 1)
-		deliver(t, a, "Message-ID: <1@x>")
-		if n := len(index(t, a, inbox)); n != 0 {
-			t.Error("a repeat brought back a destroyed email")
-		}
-		time.Sleep(1)
-		deliver(t, a, "Message-ID: <1@x>")
-		deliver(t, a, "Subject: Backup failed")
-		deliver(t, a, "Subject: Backup failed")
-		if n := len(index(t, a, inbox)); n != 3 {
-			t.Errorf("got %d emails, want 3", n)
-		}
-	})
+func TestRepeatedDelivery(t *testing.T) { eachBackend(t, testRepeatedDelivery) }
+
+func testRepeatedDelivery(t *testing.T, backend store.Backend) {
+	clock := newClock()
+	_, a := openAt(t, backend, 1<<20, clock)
+	first := deliver(t, a, "Message-ID: <1@x>")
+	if again := deliver(t, a, "Message-ID: <1@x>"); again.ID != first.ID {
+		t.Error("a repeat was stored again")
+	}
+	inbox := first.Placements[0].Mailbox
+	if _, err := update(t, a, store.EmailUpdate{ID: first.ID, RemoveFrom: []store.MailboxID{inbox}}); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(7*24*time.Hour - time.Millisecond)
+	deliver(t, a, "Message-ID: <1@x>")
+	if n := len(index(t, a, inbox)); n != 0 {
+		t.Error("a repeat brought back a destroyed email")
+	}
+	clock.advance(time.Millisecond)
+	deliver(t, a, "Message-ID: <1@x>")
+	deliver(t, a, "Subject: Backup failed")
+	deliver(t, a, "Subject: Backup failed")
+	if n := len(index(t, a, inbox)); n != 3 {
+		t.Errorf("got %d emails, want 3", n)
+	}
 }
 
-func TestQuota(t *testing.T) {
-	backend := memory.New()
+func TestQuota(t *testing.T) { eachBackend(t, testQuota) }
+
+func testQuota(t *testing.T, backend store.Backend) {
 	size := int64(len(delivery("Subject: 1").Message) + len(delivery().Trace))
 	_, a := open(t, backend, 2*size)
 	first := deliver(t, a, "Subject: 1")
@@ -171,8 +179,10 @@ func TestQuota(t *testing.T) {
 	deliver(t, a, "Subject: 3")
 }
 
-func TestThreads(t *testing.T) {
-	_, a := open(t, memory.New(), 1<<20)
+func TestThreads(t *testing.T) { eachBackend(t, testThreads) }
+
+func testThreads(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
 	lunch := deliver(t, a, "Message-ID: <1@x>", "Subject: Lunch")
 	other := deliver(t, a, "Message-ID: <2@x>", "Subject: Lunch")
 	if lunch.Thread == other.Thread {
@@ -195,8 +205,10 @@ func TestThreads(t *testing.T) {
 	}
 }
 
-func TestUpdate(t *testing.T) {
-	_, a := open(t, memory.New(), 1<<20)
+func TestUpdate(t *testing.T) { eachBackend(t, testUpdate) }
+
+func testUpdate(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
 	email := deliver(t, a, "Subject: 1")
 	inbox := email.Placements[0].Mailbox
 	work := must[store.Mailbox](t)(a.CreateMailbox(t.Context(), store.NewMailbox{Name: "Work"}))
@@ -238,8 +250,10 @@ func TestUpdate(t *testing.T) {
 	}
 }
 
-func TestMailboxRules(t *testing.T) {
-	_, a := open(t, memory.New(), 1<<20)
+func TestMailboxRules(t *testing.T) { eachBackend(t, testMailboxRules) }
+
+func testMailboxRules(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
 	ctx := t.Context()
 	inbox := mailboxes(t, a)[0]
 	create := func(name string, parent store.MailboxID) (store.Mailbox, error) {
@@ -294,47 +308,50 @@ func TestMailboxRules(t *testing.T) {
 	}
 }
 
-func TestCleanUp(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st, a := open(t, memory.New(), 1<<20)
-		start := must[store.State](t)(a.State(t.Context()))
-		kept := deliver(t, a, "Subject: 1")
-		known := must[store.State](t)(a.State(t.Context()))
-		gone := deliver(t, a, "Subject: 2")
-		inbox := gone.Placements[0].Mailbox
-		must[store.Email](t)(update(t, a, store.EmailUpdate{ID: gone.ID, RemoveFrom: []store.MailboxID{inbox}}))
-		latest := must[store.State](t)(a.State(t.Context()))
-		cleanUp := func() {
-			t.Helper()
-			if err := st.CleanUp(t.Context()); err != nil {
-				t.Fatal(err)
-			}
+func TestCleanUp(t *testing.T) { eachBackend(t, testCleanUp) }
+
+func testCleanUp(t *testing.T, backend store.Backend) {
+	clock := newClock()
+	st, a := openAt(t, backend, 1<<20, clock)
+	start := must[store.State](t)(a.State(t.Context()))
+	kept := deliver(t, a, "Subject: 1")
+	known := must[store.State](t)(a.State(t.Context()))
+	gone := deliver(t, a, "Subject: 2")
+	inbox := gone.Placements[0].Mailbox
+	must[store.Email](t)(update(t, a, store.EmailUpdate{ID: gone.ID, RemoveFrom: []store.MailboxID{inbox}}))
+	latest := must[store.State](t)(a.State(t.Context()))
+	cleanUp := func() {
+		t.Helper()
+		if err := st.CleanUp(t.Context()); err != nil {
+			t.Fatal(err)
 		}
+	}
 
-		time.Sleep(24 * time.Hour)
-		cleanUp()
-		must[string](t)(readRaw(t, a, gone.ID))
-		time.Sleep(1)
-		cleanUp()
-		_, err := readRaw(t, a, gone.ID)
-		wantErr(t, err, store.ErrNoEmail)
-		must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), start, 10))
+	clock.advance(24 * time.Hour)
+	cleanUp()
+	must[string](t)(readRaw(t, a, gone.ID))
+	clock.advance(time.Millisecond)
+	cleanUp()
+	_, err := readRaw(t, a, gone.ID)
+	wantErr(t, err, store.ErrNoEmail)
+	must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), start, 10))
 
-		time.Sleep(29 * 24 * time.Hour)
-		cleanUp()
-		_, err = a.EmailChanges(t.Context(), known, 10)
-		wantErr(t, err, store.ErrStateTooOld)
-		must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), latest, 10))
-		must[string](t)(readRaw(t, a, kept.ID))
+	clock.advance(29 * 24 * time.Hour)
+	cleanUp()
+	_, err = a.EmailChanges(t.Context(), known, 10)
+	wantErr(t, err, store.ErrStateTooOld)
+	must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), latest, 10))
+	must[string](t)(readRaw(t, a, kept.ID))
 
-		latest.History = "other"
-		_, err = a.EmailChanges(t.Context(), latest, 10)
-		wantErr(t, err, store.ErrStateTooOld)
-	})
+	latest.History = "other"
+	_, err = a.EmailChanges(t.Context(), latest, 10)
+	wantErr(t, err, store.ErrStateTooOld)
 }
 
-func TestSignIn(t *testing.T) {
-	st := store.New(memory.New(), 1<<20)
+func TestSignIn(t *testing.T) { eachBackend(t, testSignIn) }
+
+func testSignIn(t *testing.T, backend store.Backend) {
+	st := store.New(backend, 1<<20)
 	ctx := t.Context()
 	login := func(sub string) store.Login { return store.Login{Issuer: "https://id", Subject: sub} }
 	a := must[store.AccountID](t)(st.AddAccount(ctx, "A@x", store.Login{}))
@@ -342,7 +359,7 @@ func TestSignIn(t *testing.T) {
 	if again := must[store.AccountID](t)(st.AddAccount(ctx, "a@x", store.Login{})); again != a {
 		t.Error("adding an account again made another one")
 	}
-	_, err := st.AddAccount(ctx, "c@x", login("b"))
+	_, err := st.AddAccount(ctx, "a@x", login("b"))
 	wantErr(t, err, store.ErrConflict)
 
 	for _, tt := range []struct {
@@ -397,8 +414,9 @@ func (db failingDB) Update(ctx context.Context, fn func(store.MetaTx) error) err
 	})
 }
 
-func TestFailedWriteChangesNothing(t *testing.T) {
-	backend := memory.New()
+func TestFailedWriteChangesNothing(t *testing.T) { eachBackend(t, testFailedWriteChangesNothing) }
+
+func testFailedWriteChangesNothing(t *testing.T, backend store.Backend) {
 	meta := &failingMeta{MetaStore: backend.Meta}
 	backend.Meta = meta
 	_, a := open(t, backend, 1<<20)
@@ -443,8 +461,10 @@ func snapshot(t *testing.T, a *store.Account) string {
 	return b.String()
 }
 
-func TestConcurrentWriters(t *testing.T) {
-	_, a := open(t, memory.New(), 1<<20)
+func TestConcurrentWriters(t *testing.T) { eachBackend(t, testConcurrentWriters) }
+
+func testConcurrentWriters(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
 	inbox := mailboxes(t, a)[0].ID
 	var wg sync.WaitGroup
 	for range 4 {
@@ -480,12 +500,14 @@ func TestConcurrentWriters(t *testing.T) {
 // TestRandomChanges makes random changes, and checks after each one that the
 // counts are right, that UIDs only go up, and that a client that follows the
 // changes ends up with the same mail.
-func TestRandomChanges(t *testing.T) {
+func TestRandomChanges(t *testing.T) { eachBackend(t, testRandomChanges) }
+
+func testRandomChanges(t *testing.T, backend store.Backend) {
 	seed := rand.Uint64()
 	t.Logf("seed %d", seed)
 	rng := rand.New(rand.NewPCG(seed, 0))
 	ctx := t.Context()
-	_, a := open(t, memory.New(), 1<<30)
+	_, a := open(t, backend, 1<<30)
 
 	state := must[store.State](t)(a.State(ctx))
 	knownEmails := make(map[store.EmailID]store.Email)
@@ -497,7 +519,11 @@ func TestRandomChanges(t *testing.T) {
 		return list[rng.IntN(len(list))].ID
 	}
 
-	for step := range 1500 {
+	steps := 1500
+	if !isMemory(backend) {
+		steps = 200 // each one takes many round trips
+	}
+	for step := range steps {
 		var ids []store.EmailID
 		for _, entry := range index(t, a, pick()) {
 			if rng.IntN(4) == 0 {

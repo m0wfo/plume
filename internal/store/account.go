@@ -5,6 +5,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Account is one user's mail. It can't reach any other account.
@@ -16,6 +17,7 @@ type Account struct {
 	db    MetaDB
 	blobs BlobStore
 	quota int64
+	now   func() time.Time
 
 	mu       sync.Mutex
 	watchers map[chan struct{}]struct{}

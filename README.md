@@ -1,7 +1,7 @@
 # plume
 
-A small mail server in one Go binary. It receives mail over SMTP, keeps it in memory and serves it over IMAP. Everything
-is lost when it stops.
+A small mail server in one Go binary. It receives mail over SMTP and serves it over IMAP. It keeps mail in
+[DocumentDB](https://github.com/documentdb/documentdb) and an S3-compatible bucket, or in memory to try it out.
 
 ## Run
 
@@ -28,6 +28,8 @@ You need Go 1.27 or later, and an identity provider that issues app passwords, s
    ./plume --config plume.yaml
    ```
 
+Mail is lost when plume stops, until you give it [somewhere to keep it](#keeping-mail).
+
 Send a message, then read it back. The last command asks for the app password:
 
 ```bash
@@ -44,12 +46,35 @@ Each option is a flag or an environment variable. The flag wins if both are set.
 | --- | --- | --- | --- |
 | `--config` | `PLUME_CONFIG` | required | The file with the identity provider and the [users](#users) |
 | none | `PLUME_OIDC_CLIENT_SECRET` | required | plume's client secret there. It is not a flag, because other users on the machine can see those |
+| none | `PLUME_DATABASE_URI` | none | The `mongodb://` URI of the database. It is not a flag, because it has a password in it |
+| `--database-prefix` | `PLUME_DATABASE_PREFIX` | `plume` | What the names of plume's databases begin with |
+| `--s3-bucket` | `PLUME_S3_BUCKET` | none | The bucket for raw messages |
+| `--s3-endpoint` | `PLUME_S3_ENDPOINT` | AWS | The URL of the object store, if it isn't AWS |
 | `--smtp-addr` | `PLUME_SMTP_ADDR` | `127.0.0.1:2525` | Where to receive mail |
 | `--imap-addr` | `PLUME_IMAP_ADDR` | `127.0.0.1:1143` | Where to serve IMAP. It has to be on this machine unless `--imap-proxy` is set |
 | `--imap-proxy` | `PLUME_IMAP_PROXY` | `none` | What handles TLS in front of IMAP. See [TLS](#tls) |
 | `--hostname` | `PLUME_HOSTNAME` | `localhost` | The name that the SMTP server gives for itself |
 | `--max-message-bytes` | `PLUME_MAX_MESSAGE_BYTES` | 10 MiB | Larger messages are refused |
-| `--max-mailbox-bytes` | `PLUME_MAX_MAILBOX_BYTES` | 64 MiB | The most mail to keep for each user. Mail that does not fit is refused, and the sender can retry later. Deleted mail doesn't count, but uses memory for another day |
+| `--max-mailbox-bytes` | `PLUME_MAX_MAILBOX_BYTES` | 64 MiB | The most mail to keep for each user. Mail that does not fit is refused, and the sender can retry later. Deleted mail doesn't count, but takes up space for another day |
+
+## Keeping mail
+
+Set both `PLUME_DATABASE_URI` and `--s3-bucket`. The bucket has to exist. plume creates its databases by using them: `plume`
+for the list of accounts, and one for each account, such as `plume_a01kdq…`.
+
+```bash
+export PLUME_DATABASE_URI='mongodb://user:password@db.example.com:10260/?tls=true'
+export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=…
+./plume --config plume.yaml --s3-bucket mail --s3-endpoint https://s3.example.com
+```
+
+- **Database:** it needs transactions. Only DocumentDB 1.3 has been tested.
+- **Bucket credentials** come from the usual AWS variables, files or machine role. They must allow `GetObject`, `PutObject` and `DeleteObject` on the
+  objects, and `ListBucket` on the bucket. Don't let anything else write to or expire objects in it.
+- **After a crash**, no confirmed mail is lost. DocumentDB can keep one account locked for 30 seconds, so new mail and flag changes for
+  it wait. Creating accounts can wait as long. Raw messages that were left behind are deleted after a day.
+- **Several plume processes** can share the same storage. But if mail arrives through one process, an `IDLE` connection on another
+  doesn't report it yet. The client sees it at its next command.
 
 ## Users
 
@@ -64,6 +89,12 @@ users:
   - email: bob@example.com
     sub: 0b9c6d1e-5a7f             # optional: Bob's user ID at the identity provider
 ```
+
+If you remove a user, their account is disabled at the next start, and nothing is deleted. They can't sign in, and senders are asked to try again
+later. Put them back to undo it.
+
+To change someone's address, set their `sub` and the new address at the same time. Without the `sub`, plume can't tell that it is the same
+person, and creates an empty mailbox.
 
 With a `sub`, only that person can ever sign in. Without one, the mailbox goes to the first person who signs in with that address as their
 verified email.
@@ -112,10 +143,20 @@ does not offer `STARTTLS`.
 
 - `internal/store` has the rules for mail, such as UIDs, threads, counts and changes. It does not depend on SMTP or IMAP, so a JMAP
   server can use it too. The [data model](decisions/0000-data-model.md) explains it.
-- `internal/store/memory` is where the store keeps everything for now. Other backends implement the interfaces in
-  `internal/store/backend.go`.
+- `internal/store/mongodb` keeps accounts and everything about mail except the raw messages, which are in `internal/store/s3`.
+  `internal/store/memory` replaces both when plume runs without them. All implement the interfaces in `internal/store/backend.go`.
 - `internal/smtpd` delivers to the store, with [go-smtp](https://github.com/emersion/go-smtp).
 - `internal/auth` checks app passwords.
 - `internal/imapd` serves the store, with [go-imap](https://github.com/emersion/go-imap) v2.
 
-Run the tests with `go test -race ./...`.
+## Tests
+
+`go test -race ./...` needs nothing else, but skips the tests on real servers. To run those too, which takes about a minute more:
+
+```bash
+docker compose up --detach --wait
+export PLUME_TEST_DATABASE_URI='mongodb://plume:Test-only-1@127.0.0.1:10260/?tls=true&tlsInsecure=true&directConnection=true'
+export PLUME_TEST_S3_ENDPOINT=http://127.0.0.1:7070 PLUME_TEST_S3_BUCKET=plume
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testsecret
+go test -race ./...
+```
