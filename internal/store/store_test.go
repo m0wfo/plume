@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/m0wfo/plume/internal/store"
+	"github.com/m0wfo/plume/internal/testservers"
 )
 
 const alice = "alice@example.com"
@@ -109,7 +110,7 @@ func readRaw(t *testing.T, a *store.Account, id store.EmailID) (string, error) {
 	return string(raw), err
 }
 
-func TestDeliver(t *testing.T) { eachBackend(t, testDeliver) }
+func TestDeliver(t *testing.T) { testservers.Each(t, testDeliver) }
 
 func testDeliver(t *testing.T, backend store.Backend) {
 	_, a := open(t, backend, 1<<20)
@@ -138,7 +139,7 @@ func testDeliver(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestRepeatedDelivery(t *testing.T) { eachBackend(t, testRepeatedDelivery) }
+func TestRepeatedDelivery(t *testing.T) { testservers.Each(t, testRepeatedDelivery) }
 
 func testRepeatedDelivery(t *testing.T, backend store.Backend) {
 	clock := newClock()
@@ -165,7 +166,7 @@ func testRepeatedDelivery(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestQuota(t *testing.T) { eachBackend(t, testQuota) }
+func TestQuota(t *testing.T) { testservers.Each(t, testQuota) }
 
 func testQuota(t *testing.T, backend store.Backend) {
 	size := int64(len(delivery("Subject: 1").Message) + len(delivery().Trace))
@@ -180,7 +181,7 @@ func testQuota(t *testing.T, backend store.Backend) {
 	deliver(t, a, "Subject: 3")
 }
 
-func TestThreads(t *testing.T) { eachBackend(t, testThreads) }
+func TestThreads(t *testing.T) { testservers.Each(t, testThreads) }
 
 func testThreads(t *testing.T, backend store.Backend) {
 	_, a := open(t, backend, 1<<20)
@@ -206,7 +207,7 @@ func testThreads(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestUpdate(t *testing.T) { eachBackend(t, testUpdate) }
+func TestUpdate(t *testing.T) { testservers.Each(t, testUpdate) }
 
 func testUpdate(t *testing.T, backend store.Backend) {
 	_, a := open(t, backend, 1<<20)
@@ -253,7 +254,7 @@ func testUpdate(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestAdd(t *testing.T) { eachBackend(t, testAdd) }
+func TestAdd(t *testing.T) { testservers.Each(t, testAdd) }
 
 func testAdd(t *testing.T, backend store.Backend) {
 	_, a := open(t, backend, 100)
@@ -298,7 +299,7 @@ func testAdd(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestMailboxRules(t *testing.T) { eachBackend(t, testMailboxRules) }
+func TestMailboxRules(t *testing.T) { testservers.Each(t, testMailboxRules) }
 
 func testMailboxRules(t *testing.T, backend store.Backend) {
 	_, a := open(t, backend, 1<<20)
@@ -356,7 +357,7 @@ func testMailboxRules(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestCleanUp(t *testing.T) { eachBackend(t, testCleanUp) }
+func TestCleanUp(t *testing.T) { testservers.Each(t, testCleanUp) }
 
 func testCleanUp(t *testing.T, backend store.Backend) {
 	clock := newClock()
@@ -396,7 +397,7 @@ func testCleanUp(t *testing.T, backend store.Backend) {
 	wantErr(t, err, store.ErrStateTooOld)
 }
 
-func TestSignIn(t *testing.T) { eachBackend(t, testSignIn) }
+func TestSignIn(t *testing.T) { testservers.Each(t, testSignIn) }
 
 func testSignIn(t *testing.T, backend store.Backend) {
 	st := store.New(backend, 1<<20)
@@ -462,7 +463,7 @@ func (db failingDB) Update(ctx context.Context, fn func(store.MetaTx) error) err
 	})
 }
 
-func TestFailedWriteChangesNothing(t *testing.T) { eachBackend(t, testFailedWriteChangesNothing) }
+func TestFailedWriteChangesNothing(t *testing.T) { testservers.Each(t, testFailedWriteChangesNothing) }
 
 func testFailedWriteChangesNothing(t *testing.T, backend store.Backend) {
 	meta := &failingMeta{MetaStore: backend.Meta}
@@ -509,7 +510,7 @@ func snapshot(t *testing.T, a *store.Account) string {
 	return b.String()
 }
 
-func TestConcurrentWriters(t *testing.T) { eachBackend(t, testConcurrentWriters) }
+func TestConcurrentWriters(t *testing.T) { testservers.Each(t, testConcurrentWriters) }
 
 func testConcurrentWriters(t *testing.T, backend store.Backend) {
 	_, a := open(t, backend, 1<<20)
@@ -548,7 +549,7 @@ func testConcurrentWriters(t *testing.T, backend store.Backend) {
 // TestRandomChanges makes random changes, and checks after each one that the
 // counts are right, that UIDs only go up, and that a client that follows the
 // changes ends up with the same mail.
-func TestRandomChanges(t *testing.T) { eachBackend(t, testRandomChanges) }
+func TestRandomChanges(t *testing.T) { testservers.Each(t, testRandomChanges) }
 
 func testRandomChanges(t *testing.T, backend store.Backend) {
 	seed := rand.Uint64()

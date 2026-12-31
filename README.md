@@ -162,12 +162,17 @@ does not offer `STARTTLS`.
 
 ## Tests
 
-`go test -race ./...` needs nothing else, but skips the tests on real servers. To run those too, which takes about a minute more:
+`go test -race ./...` needs nothing else, but skips the tests on real servers. The integration suite runs all of them. It needs Docker, and
+`mbsync` from the package `isync`:
 
 ```bash
-docker compose up --detach --wait
-export PLUME_TEST_DATABASE_URI='mongodb://plume:Test-only-1@127.0.0.1:10260/?tls=true&tlsInsecure=true&directConnection=true'
-export PLUME_TEST_S3_ENDPOINT=http://127.0.0.1:7070 PLUME_TEST_S3_BUCKET=plume
-export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testsecret
-go test -race ./...
+scripts/integration                              # everything
+scripts/integration -run TestSyncWithMbsync .    # or one test, with the arguments of go test
+docker compose down                              # stops the servers
 ```
+
+Every pull request runs it, and there a test that lacks a server or `mbsync` fails instead of being skipped. It covers:
+
+- The store, and every SMTP and IMAP test, on DocumentDB and an S3 server as well as in memory.
+- Crashes while mail arrives: plume is killed, the database is killed, or the answer to a commit is lost.
+- plume as a separate process: a restart after a crash, and two copies of a mailbox that `mbsync` keeps the same.

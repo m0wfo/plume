@@ -48,20 +48,29 @@ jobs:
         if: ${{ !cancelled() }}
         run: go build ./...
 
-      - name: Start a database and an object store
-        if: ${{ !cancelled() }}
-        run: docker compose up --detach --wait
-
-      # Without the variables, the tests would skip everything that needs servers.
       - name: go test
         if: ${{ !cancelled() }}
-        env:
-          PLUME_TEST_DATABASE_URI: mongodb://plume:Test-only-1@127.0.0.1:10260/?tls=true&tlsInsecure=true&directConnection=true
-          PLUME_TEST_S3_ENDPOINT: http://127.0.0.1:7070
-          PLUME_TEST_S3_BUCKET: plume
-          AWS_ACCESS_KEY_ID: test
-          AWS_SECRET_ACCESS_KEY: testsecret
         run: go test -race ./...
+
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install mbsync
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends isync
+
+      # The script makes tests fail if they would skip, so none can go missing here.
+      - name: Run all tests on real servers
+        run: scripts/integration
 
       - name: Server logs
         if: ${{ failure() }}

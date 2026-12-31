@@ -3,10 +3,8 @@ package store_test
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,88 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
-
 	"github.com/m0wfo/plume/internal/store"
 	"github.com/m0wfo/plume/internal/store/memory"
-	"github.com/m0wfo/plume/internal/store/mongodb"
-	"github.com/m0wfo/plume/internal/store/s3"
+	"github.com/m0wfo/plume/internal/testservers"
 )
-
-// servers returns where the servers for the tests are. The tests run in memory,
-// and also on real servers if these are set. Each test uses databases of its own
-// and deletes them. The README says how to start the servers.
-//
-// Tests have to call it themselves. If the variables were read before the tests
-// start, Go would reuse old results after they change.
-func servers() (databaseURI, bucket, endpoint string) {
-	return os.Getenv("PLUME_TEST_DATABASE_URI"), os.Getenv("PLUME_TEST_S3_BUCKET"), os.Getenv("PLUME_TEST_S3_ENDPOINT")
-}
-
-func eachBackend(t *testing.T, test func(t *testing.T, backend store.Backend)) {
-	t.Parallel()
-	t.Run("memory", func(t *testing.T) { test(t, memory.New()) })
-	t.Run("servers", func(t *testing.T) { test(t, connect(t, newPrefix(t))) })
-}
 
 func isMemory(backend store.Backend) bool {
 	return reflect.TypeOf(backend.Blobs) == reflect.TypeOf(memory.New().Blobs)
-}
-
-// newPrefix returns a prefix for the databases of one test, and deletes them when
-// it ends. It skips the test if there are no servers.
-func newPrefix(t *testing.T) string {
-	t.Helper()
-	databaseURI, bucket, _ := servers()
-	if databaseURI == "" || bucket == "" {
-		t.Skip("PLUME_TEST_DATABASE_URI and PLUME_TEST_S3_BUCKET are not set")
-	}
-	prefix := fmt.Sprintf("plumetest%d", time.Now().UnixNano())
-	t.Cleanup(func() {
-		ctx := context.Background()
-		client, err := mongo.Connect(options.Client().ApplyURI(databaseURI))
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer client.Disconnect(ctx)
-		names, err := client.ListDatabaseNames(ctx, bson.D{})
-		for _, name := range names {
-			if name == prefix || strings.HasPrefix(name, prefix+"_") {
-				err = errors.Join(err, client.Database(name).Drop(ctx))
-			}
-		}
-		if err != nil {
-			t.Error("can't delete the databases:", err)
-		}
-	})
-	return prefix
-}
-
-func connect(t *testing.T, prefix string) store.Backend {
-	t.Helper()
-	backend, stop, err := dial(t.Context(), prefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(stop)
-	return backend
-}
-
-func dial(ctx context.Context, prefix string) (store.Backend, func(), error) {
-	databaseURI, bucketName, endpoint := servers()
-	bucket, err := s3.Open(ctx, bucketName, endpoint)
-	if err != nil {
-		return store.Backend{}, nil, err
-	}
-	db, err := mongodb.Connect(ctx, databaseURI, prefix)
-	if err != nil {
-		return store.Backend{}, nil, err
-	}
-	backend := store.Backend{Directory: db.Directory(), Meta: db.Meta(), Blobs: bucket}
-	return backend, func() { db.Close(context.Background()) }, nil
 }
 
 // clock is a clock that runs only when told to.
@@ -106,7 +29,7 @@ func newClock() *clock { return &clock{time.Now().UTC().Truncate(time.Millisecon
 func (c *clock) now() time.Time          { return c.time }
 func (c *clock) advance(d time.Duration) { c.time = c.time.Add(d) }
 
-func TestBlobs(t *testing.T) { eachBackend(t, testBlobs) }
+func TestBlobs(t *testing.T) { testservers.Each(t, testBlobs) }
 
 func testBlobs(t *testing.T, backend store.Backend) {
 	ctx, blobs := t.Context(), backend.Blobs
@@ -175,7 +98,7 @@ func testBlobs(t *testing.T, backend store.Backend) {
 
 // TestRecords checks that nothing about an email gets lost on the way to the
 // backend and back.
-func TestRecords(t *testing.T) { eachBackend(t, testRecords) }
+func TestRecords(t *testing.T) { testservers.Each(t, testRecords) }
 
 func testRecords(t *testing.T, backend store.Backend) {
 	_, a := open(t, backend, 100<<20)
@@ -219,7 +142,7 @@ func testRecords(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestSetUsers(t *testing.T) { eachBackend(t, testSetUsers) }
+func TestSetUsers(t *testing.T) { testservers.Each(t, testSetUsers) }
 
 func testSetUsers(t *testing.T, backend store.Backend) {
 	ctx := t.Context()
@@ -270,7 +193,7 @@ func testSetUsers(t *testing.T, backend store.Backend) {
 	}
 }
 
-func TestUnusedBlobs(t *testing.T) { eachBackend(t, testUnusedBlobs) }
+func TestUnusedBlobs(t *testing.T) { testservers.Each(t, testUnusedBlobs) }
 
 func testUnusedBlobs(t *testing.T, backend store.Backend) {
 	ctx := t.Context()
@@ -313,7 +236,7 @@ func testUnusedBlobs(t *testing.T, backend store.Backend) {
 }
 
 // Processes that share a backend can start at the same moment.
-func TestStartTogether(t *testing.T) { eachBackend(t, testStartTogether) }
+func TestStartTogether(t *testing.T) { testservers.Each(t, testStartTogether) }
 
 func testStartTogether(t *testing.T, backend store.Backend) {
 	users := []store.User{{Address: "a@x"}, {Address: "b@x", Login: store.Login{Issuer: "https://id", Subject: "b"}}}
