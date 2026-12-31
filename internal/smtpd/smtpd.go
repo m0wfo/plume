@@ -61,6 +61,10 @@ func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
 			EnhancedCode: smtp.EnhancedCode{5, 1, 1},
 			Message:      "No such mailbox here",
 		}
+	} else if errors.Is(err, store.ErrDisabled) {
+		// Not a permanent error, in case the user was removed by mistake.
+		s.log.Info("recipient disabled", "to", to)
+		return errTryLater
 	} else if err != nil {
 		s.log.Error("can't look up a recipient", "to", to, "err", err)
 		return errTryLater

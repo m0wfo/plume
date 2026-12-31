@@ -1,5 +1,5 @@
-// Plume is a small mail server. It receives mail over SMTP, keeps it in memory
-// and serves it over IMAP.
+// Plume is a small mail server. It receives mail over SMTP and serves it over
+// IMAP. It keeps mail in a database and an object store, or in memory.
 package main
 
 import (
@@ -21,9 +21,14 @@ import (
 	"github.com/m0wfo/plume/internal/smtpd"
 	"github.com/m0wfo/plume/internal/store"
 	"github.com/m0wfo/plume/internal/store/memory"
+	"github.com/m0wfo/plume/internal/store/mongodb"
+	"github.com/m0wfo/plume/internal/store/s3"
 )
 
-const clientSecretVariable = "PLUME_OIDC_CLIENT_SECRET"
+const (
+	clientSecretVariable = "PLUME_OIDC_CLIENT_SECRET"
+	databaseURIVariable  = "PLUME_DATABASE_URI"
+)
 
 type config struct {
 	Config    string `required:"" type:"existingfile" env:"PLUME_CONFIG" placeholder:"FILE" help:"YAML file with the identity provider and the users."`
@@ -31,8 +36,13 @@ type config struct {
 	IMAPAddr  string `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. It must be on this machine unless --imap-proxy is set."`
 	IMAPProxy string `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
 	Hostname  string `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
-	// ClientSecret is not a flag, because other users on the machine can see those.
+	// ClientSecret and DatabaseURI are not flags, because other users on the machine
+	// can see those.
 	ClientSecret    string `kong:"-"`
+	DatabaseURI     string `kong:"-"`
+	DatabasePrefix  string `env:"PLUME_DATABASE_PREFIX" default:"plume" help:"What the names of plume's databases begin with."`
+	S3Bucket        string `name:"s3-bucket" env:"PLUME_S3_BUCKET" help:"Bucket for the raw messages."`
+	S3Endpoint      string `name:"s3-endpoint" env:"PLUME_S3_ENDPOINT" placeholder:"URL" help:"URL of the object store, if it isn't AWS."`
 	MaxMessageBytes int64  `env:"PLUME_MAX_MESSAGE_BYTES" default:"10485760" help:"Largest message to accept."`
 	MaxMailboxBytes int64  `env:"PLUME_MAX_MAILBOX_BYTES" default:"67108864" help:"Most mail to keep for each user. Mail that does not fit is refused."`
 }
@@ -41,9 +51,10 @@ func main() {
 	var cfg config
 	kctx := kong.Parse(&cfg,
 		kong.Name("plume"),
-		kong.Description("Receives mail over SMTP, keeps it in memory and serves it over IMAP. Everything is lost when it stops."),
+		kong.Description("Receives mail over SMTP and serves it over IMAP. Without a database and a bucket, everything is lost when it stops."),
 	)
 	cfg.ClientSecret = os.Getenv(clientSecretVariable)
+	cfg.DatabaseURI = os.Getenv(databaseURIVariable)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -59,15 +70,21 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	if cfg.ClientSecret == "" {
 		return fmt.Errorf("set %s to plume's client secret at the identity provider", clientSecretVariable)
 	}
-	st := store.New(memory.New(), cfg.MaxMailboxBytes)
-	for _, u := range file.Users {
-		var login store.Login
+	backend, closeBackend, err := openBackend(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	defer closeBackend()
+	st := store.New(backend, cfg.MaxMailboxBytes)
+	users := make([]store.User, len(file.Users))
+	for i, u := range file.Users {
+		users[i].Address = u.Email
 		if u.Sub != "" {
-			login = store.Login{Issuer: file.OIDC.Issuer, Subject: u.Sub}
+			users[i].Login = store.Login{Issuer: file.OIDC.Issuer, Subject: u.Sub}
 		}
-		if _, err := st.AddAccount(ctx, u.Email, login); err != nil {
-			return err
-		}
+	}
+	if err := st.SetUsers(ctx, users); err != nil {
+		return err
 	}
 	checker, err := auth.New(auth.Config{
 		Issuer:       file.OIDC.Issuer,
@@ -114,6 +131,30 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	return err
 }
 
+// openBackend connects to where mail is kept. Call the function when done.
+func openBackend(ctx context.Context, cfg config, log *slog.Logger) (store.Backend, func(), error) {
+	if cfg.DatabaseURI == "" && cfg.S3Bucket == "" {
+		log.Warn("mail is kept in memory, and lost when plume stops")
+		return memory.New(), func() {}, nil
+	}
+	if cfg.DatabaseURI == "" || cfg.S3Bucket == "" {
+		return store.Backend{}, nil, fmt.Errorf("to keep mail, set both %s and --s3-bucket", databaseURIVariable)
+	}
+	bucket, err := s3.Open(ctx, cfg.S3Bucket, cfg.S3Endpoint)
+	if err != nil {
+		return store.Backend{}, nil, fmt.Errorf("can't use the object store: %w", err)
+	}
+	db, err := mongodb.Connect(ctx, cfg.DatabaseURI, cfg.DatabasePrefix)
+	if err != nil {
+		return store.Backend{}, nil, fmt.Errorf("can't use the database: %w", err)
+	}
+	return store.Backend{Directory: db.Directory(), Meta: db.Meta(), Blobs: bucket}, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = db.Close(ctx)
+	}, nil
+}
+
 // listenIMAP listens where only this machine or a proxy that handles TLS can
 // connect.
 func listenIMAP(addr, proxy string) (net.Listener, error) {
@@ -135,14 +176,19 @@ func listenIMAP(addr, proxy string) (net.Listener, error) {
 	return l, nil
 }
 
-// cleanUp deletes the remains of old mail every hour until ctx is done.
+// cleanUp deletes the remains of old mail every hour until ctx is done. Once a
+// day, it also looks for raw messages that a crash left behind.
 func cleanUp(ctx context.Context, st *store.Store, log *slog.Logger) {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
-	for {
+	for hour := 0; ; hour++ {
 		select {
 		case <-ticker.C:
-			if err := st.CleanUp(ctx); err != nil {
+			err := st.CleanUp(ctx)
+			if hour%24 == 0 {
+				err = errors.Join(err, st.DeleteUnusedBlobs(ctx))
+			}
+			if err != nil {
 				log.Error("can't clean up", "err", err)
 			}
 		case <-ctx.Done():

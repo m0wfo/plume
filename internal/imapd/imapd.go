@@ -384,7 +384,9 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 			return err
 		}
 		for _, email := range emails {
-			envelopes[email.ID] = imapEnvelope(email.Envelope)
+			if !email.Envelope.TooLarge {
+				envelopes[email.ID] = imapEnvelope(email.Envelope)
+			}
 		}
 	}
 
@@ -400,7 +402,7 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 				return err
 			}
 		}
-		if options.Envelope && envelope == nil { // destroyed, but the client doesn't know
+		if options.Envelope && envelope == nil { // too large, or destroyed without the client knowing
 			// On a malformed header, this still returns the fields before the error.
 			header, _ := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
 			envelope = imapserver.ExtractEnvelope(header)

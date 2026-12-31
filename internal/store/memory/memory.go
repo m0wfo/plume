@@ -8,7 +8,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,7 +26,7 @@ func New() store.Backend {
 			addresses: make(map[string]store.AccountID),
 		},
 		Meta:  &metaStore{dbs: make(map[store.AccountID]*metaDB)},
-		Blobs: &blobStore{blobs: make(map[string][]byte)},
+		Blobs: &blobStore{blobs: make(map[string]blob)},
 	}
 }
 
@@ -81,14 +84,44 @@ func (d *directory) taken(login store.Login) bool {
 	return false
 }
 
-func (d *directory) List(context.Context) ([]store.AccountID, error) {
+func (d *directory) FindLogin(_ context.Context, login store.Login) (store.DirectoryEntry, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	var ids []store.AccountID
-	for id := range d.entries {
-		ids = append(ids, id)
+	for _, entry := range d.entries {
+		if entry.Login == login && login != (store.Login{}) {
+			return entry, nil
+		}
 	}
-	return ids, nil
+	return store.DirectoryEntry{}, store.ErrNoAccount
+}
+
+func (d *directory) Move(_ context.Context, id store.AccountID, address string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if owner, ok := d.addresses[address]; ok && owner != id {
+		return store.ErrConflict
+	}
+	maps.DeleteFunc(d.addresses, func(_ string, owner store.AccountID) bool { return owner == id })
+	d.addresses[address] = id
+	return nil
+}
+
+func (d *directory) SetDisabled(_ context.Context, id store.AccountID, disabled bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.entries[id]
+	if !ok {
+		return store.ErrNoAccount
+	}
+	entry.Disabled = disabled
+	d.entries[id] = entry
+	return nil
+}
+
+func (d *directory) List(context.Context) ([]store.DirectoryEntry, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return slices.Collect(maps.Values(d.entries)), nil
 }
 
 type metaStore struct {
@@ -178,6 +211,12 @@ func (db *metaDB) EmailsByDeliveryKey(ctx context.Context, key string) ([]store.
 	return db.data.EmailsByDeliveryKey(ctx, key)
 }
 
+func (db *metaDB) EmailsByBlob(ctx context.Context, ids []store.BlobID) ([]store.EmailRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.data.EmailsByBlob(ctx, ids)
+}
+
 func (db *metaDB) EmailsChangedAfter(ctx context.Context, since store.ModSeq, limit int) ([]store.EmailRecord, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -256,6 +295,10 @@ func (d *data) EmailsByThreadKey(_ context.Context, keys []string) ([]store.Emai
 
 func (d *data) EmailsByDeliveryKey(_ context.Context, key string) ([]store.EmailRecord, error) {
 	return d.filter(func(e *store.EmailRecord) bool { return e.DeliveryKey == key }), nil
+}
+
+func (d *data) EmailsByBlob(_ context.Context, ids []store.BlobID) ([]store.EmailRecord, error) {
+	return d.filter(func(e *store.EmailRecord) bool { return e.Blob != "" && slices.Contains(ids, e.Blob) }), nil
 }
 
 func (d *data) EmailsChangedAfter(_ context.Context, since store.ModSeq, limit int) ([]store.EmailRecord, error) {
@@ -337,19 +380,24 @@ func restore[K comparable, V any](m map[K]V, key K) func() {
 	}
 }
 
+type blob struct {
+	data       []byte
+	modifiedAt time.Time
+}
+
 type blobStore struct {
 	mu    sync.RWMutex
-	blobs map[string][]byte
+	blobs map[string]blob
 }
 
 func (s *blobStore) Put(_ context.Context, key string, r io.Reader, size int64) error {
-	blob := make([]byte, size)
-	if _, err := io.ReadFull(r, blob); err != nil {
+	data := make([]byte, size)
+	if _, err := io.ReadFull(r, data); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.blobs[key] = blob
+	s.blobs[key] = blob{data, time.Now()}
 	return nil
 }
 
@@ -361,9 +409,9 @@ func (s *blobStore) Get(_ context.Context, key string, offset, length int64) (io
 		return nil, fmt.Errorf("no blob %s", key)
 	}
 	if length < 0 {
-		length = int64(len(blob)) - offset
+		length = int64(len(blob.data)) - offset
 	}
-	return io.NopCloser(io.NewSectionReader(bytes.NewReader(blob), offset, length)), nil
+	return io.NopCloser(io.NewSectionReader(bytes.NewReader(blob.data), offset, length)), nil
 }
 
 func (s *blobStore) Delete(_ context.Context, key string) error {
@@ -371,4 +419,23 @@ func (s *blobStore) Delete(_ context.Context, key string) error {
 	defer s.mu.Unlock()
 	delete(s.blobs, key)
 	return nil
+}
+
+func (s *blobStore) List(_ context.Context, prefix string) iter.Seq2[store.BlobInfo, error] {
+	return func(yield func(store.BlobInfo, error) bool) {
+		// Don't hold the lock while the caller works.
+		var infos []store.BlobInfo
+		s.mu.RLock()
+		for key, blob := range s.blobs {
+			if strings.HasPrefix(key, prefix) {
+				infos = append(infos, store.BlobInfo{Key: key, ModifiedAt: blob.modifiedAt})
+			}
+		}
+		s.mu.RUnlock()
+		for _, info := range infos {
+			if !yield(info, nil) {
+				return
+			}
+		}
+	}
 }

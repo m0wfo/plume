@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -72,7 +71,7 @@ func (t *txn) createMailbox(n NewMailbox) (*MailboxRecord, error) {
 	if err := t.checkMailbox(m); err != nil {
 		return nil, err
 	}
-	t.account.LastUIDValidity = max(t.account.LastUIDValidity+1, uint32(time.Now().Unix()))
+	t.account.LastUIDValidity = max(t.account.LastUIDValidity+1, uint32(t.now.Unix()))
 	m.UIDValidity = t.account.LastUIDValidity
 	m.Created = t.next()
 	m.PropsChanged = m.Created
@@ -174,7 +173,7 @@ func (a *Account) DestroyMailbox(ctx context.Context, id MailboxID, removeEmails
 			case m.Counts.Emails > 0:
 				return ErrMailboxEmails
 			}
-			*m = MailboxRecord{Mailbox: Mailbox{ID: id, Created: m.Created}, DestroyedAt: time.Now()}
+			*m = MailboxRecord{Mailbox: Mailbox{ID: id, Created: m.Created}, DestroyedAt: t.now}
 			t.changed[id] = true
 			return nil
 		})

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -13,29 +14,42 @@ const (
 	keepRaw = 24 * time.Hour
 	// keepMarkers is how long clients can learn that something was destroyed.
 	keepMarkers = 30 * 24 * time.Hour
+	// blobBatch is how many blobs to look up at once.
+	blobBatch = 500
 )
 
 // CleanUp deletes what is left of emails and mailboxes that were destroyed long
 // enough ago. Call it now and then. If one account fails, it does the others.
 func (s *Store) CleanUp(ctx context.Context) error {
-	ids, err := s.backend.Directory.List(ctx)
+	return s.forAll(ctx, (*Account).cleanUp)
+}
+
+// DeleteUnusedBlobs deletes the raw messages that a crash has left without an
+// email. It looks at every blob, so call it less often than CleanUp.
+func (s *Store) DeleteUnusedBlobs(ctx context.Context) error {
+	return s.forAll(ctx, (*Account).deleteUnusedBlobs)
+}
+
+func (s *Store) forAll(ctx context.Context, do func(*Account, context.Context) error) error {
+	entries, err := s.backend.Directory.List(ctx)
 	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, id := range ids {
-		account, err := s.Open(ctx, id)
+	for _, entry := range entries {
+		account, err := s.Open(ctx, entry.ID)
 		if err == nil {
-			err = account.cleanUp(ctx, time.Now())
+			err = do(account, ctx)
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("account %s: %w", id, err))
+			errs = append(errs, fmt.Errorf("account %s: %w", entry.ID, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (a *Account) cleanUp(ctx context.Context, now time.Time) error {
+func (a *Account) cleanUp(ctx context.Context) error {
+	now := a.now()
 	emails, err := a.db.EmailsDestroyedBefore(ctx, now.Add(-keepRaw))
 	if err != nil {
 		return err
@@ -83,6 +97,50 @@ func (a *Account) cleanUp(ctx context.Context, now time.Time) error {
 		}
 		return nil
 	})
+}
+
+func (a *Account) deleteUnusedBlobs(ctx context.Context) error {
+	// A newer blob may belong to a delivery that is still going on.
+	before := a.now().Add(-keepRaw)
+	prefix := a.blobKey("")
+	var batch []BlobID
+	deleteUnused := func() error {
+		emails, err := a.db.EmailsByBlob(ctx, batch)
+		if err != nil {
+			return err
+		}
+		used := make(map[BlobID]bool)
+		for _, email := range emails {
+			used[email.Blob] = true
+		}
+		for _, id := range batch {
+			if !used[id] {
+				if err := a.blobs.Delete(ctx, a.blobKey(id)); err != nil {
+					return err
+				}
+			}
+		}
+		batch = batch[:0]
+		return nil
+	}
+	for blob, err := range a.blobs.List(ctx, prefix) {
+		if err != nil {
+			return err
+		}
+		if !blob.ModifiedAt.Before(before) {
+			continue
+		}
+		batch = append(batch, BlobID(strings.TrimPrefix(blob.Key, prefix)))
+		if len(batch) == blobBatch {
+			if err := deleteUnused(); err != nil {
+				return err
+			}
+		}
+	}
+	if len(batch) == 0 {
+		return nil
+	}
+	return deleteUnused()
 }
 
 // forget records that a change can no longer be told to clients.
