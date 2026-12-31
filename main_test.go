@@ -3,15 +3,19 @@ package main
 import (
 	"io"
 	"net"
-	"slices"
-	"strings"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/alecthomas/kong"
 )
 
 func TestConfig(t *testing.T) {
-	t.Setenv("PLUME_MAILBOXES", "a@example.com,b@example.com")
+	path := filepath.Join(t.TempDir(), "plume.yaml")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PLUME_CONFIG", path)
 	t.Setenv("PLUME_SMTP_ADDR", ":25")
 	t.Setenv("PLUME_IMAP_ADDR", ":143")
 
@@ -20,11 +24,11 @@ func TestConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := parser.Parse([]string{"--imap-addr=:1143", "--oidc-issuer=https://id.example.com", "--oidc-client-id=plume"}); err != nil {
+	if _, err := parser.Parse([]string{"--imap-addr=:1143"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Mailbox) != 2 {
-		t.Errorf("mailboxes = %q", cfg.Mailbox)
+	if cfg.Config != path {
+		t.Errorf("config = %q", cfg.Config)
 	}
 	if cfg.SMTPAddr != ":25" {
 		t.Errorf("the environment did not replace the default: %q", cfg.SMTPAddr)
@@ -34,18 +38,6 @@ func TestConfig(t *testing.T) {
 	}
 	if cfg.IMAPAddr != ":1143" {
 		t.Errorf("the flag did not win over the environment: %q", cfg.IMAPAddr)
-	}
-}
-
-func TestParseMailboxes(t *testing.T) {
-	got, err := parseMailboxes([]string{" Alice@Example.com", "bob@example.com"})
-	if want := []string{"alice@example.com", "bob@example.com"}; err != nil || !slices.Equal(got, want) {
-		t.Errorf("got %v, %v", got, err)
-	}
-	for _, bad := range [][]string{{"alice"}, {""}, {"a@b", "A@b"}, {"alice@example.com:hunter2"}} {
-		if _, err := parseMailboxes(bad); err == nil || strings.Contains(err.Error(), "hunter2") {
-			t.Errorf("%q: %v", bad, err)
-		}
 	}
 }
 
