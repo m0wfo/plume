@@ -73,7 +73,7 @@ func startWith(t *testing.T, quota int64, check authFunc) servers {
 		}
 	}
 	smtpServer := smtpd.New(st, "mx.example.com", 1000, log)
-	imapServer := imapd.New(st, authenticator{st, check}, log)
+	imapServer := imapd.New(st, authenticator{st, check}, 5000, log)
 
 	listen := func() net.Listener {
 		l, err := net.Listen("tcp", "127.0.0.1:0")

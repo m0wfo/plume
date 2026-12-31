@@ -333,7 +333,7 @@ func testStartTogether(t *testing.T, backend store.Backend) {
 	st := store.New(backend, 1<<20)
 	for _, u := range users {
 		id := must[store.AccountID](t)(st.ByAddress(t.Context(), u.Address))
-		if list := mailboxes(t, must[*store.Account](t)(st.Open(t.Context(), id))); len(list) != 1 {
+		if list := mailboxes(t, must[*store.Account](t)(st.Open(t.Context(), id))); len(list) != 6 {
 			t.Errorf("%s has mailboxes %+v", u.Address, list)
 		}
 	}

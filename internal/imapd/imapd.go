@@ -1,5 +1,4 @@
-// Package imapd serves the accounts of a store over IMAP. For now, it shows only
-// the INBOX of each account.
+// Package imapd serves the accounts of a store over IMAP.
 package imapd
 
 import (
@@ -25,12 +24,10 @@ import (
 	"github.com/m0wfo/plume/internal/store"
 )
 
-const (
-	inbox     = "INBOX"
-	delimiter = '/'
-)
-
 var systemFlags = []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted, imap.FlagDraft}
+
+// libraryLimit is the largest message that the library lets clients add.
+const libraryLimit = 100 << 20
 
 // closeTimeout is how long a client may take to read why it is disconnected.
 const closeTimeout = 5 * time.Second
@@ -42,23 +39,34 @@ type Authenticator interface {
 }
 
 // New creates an IMAP server for the accounts in st. A user's name is the address
-// of their account. Passwords are accepted without TLS.
-func New(st *store.Store, authenticator Authenticator, log *slog.Logger) *imapserver.Server {
+// of their account. Clients can add messages of up to maxMessageBytes. Passwords are
+// accepted without TLS.
+func New(st *store.Store, authenticator Authenticator, maxMessageBytes int64, log *slog.Logger) *imapserver.Server {
 	return imapserver.New(&imapserver.Options{
 		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			ctx, cancel := context.WithCancel(context.Background())
 			return &session{
-				ctx:           ctx,
-				cancel:        cancel,
-				conn:          conn,
-				store:         st,
-				authenticator: authenticator,
+				ctx:             ctx,
+				cancel:          cancel,
+				conn:            conn,
+				store:           st,
+				authenticator:   authenticator,
+				maxMessageBytes: uint32(min(maxMessageBytes, libraryLimit)),
 			}, nil, nil
 		},
 		Caps: imap.CapSet{
-			imap.CapIMAP4rev1: {},
-			imap.CapUIDPlus:   {},
-			imap.CapESearch:   {},
+			imap.CapIMAP4rev1:        {},
+			imap.CapUIDPlus:          {},
+			imap.CapMove:             {},
+			imap.CapESearch:          {},
+			imap.CapNamespace:        {},
+			imap.CapChildren:         {},
+			imap.CapListExtended:     {},
+			imap.CapListStatus:       {},
+			imap.CapStatusSize:       {},
+			imap.CapSpecialUse:       {},
+			imap.CapCreateSpecialUse: {},
+			imap.CapAppendLimit:      {}, // STATUS says how much
 		},
 		InsecureAuth: true,
 		Logger:       slog.NewLogLogger(log.Handler(), slog.LevelError),
@@ -73,15 +81,15 @@ type session struct {
 	store         *store.Store
 	authenticator Authenticator
 
-	// The user's account and the mailbox that INBOX is, once they have logged in.
-	account *store.Account
-	inbox   store.MailboxID
+	maxMessageBytes uint32
+
+	account *store.Account // the user's, once they have logged in
 
 	// pollMu keeps two Polls apart. Commands on a connection run one at a time,
 	// but if it drops during IDLE, the library calls Poll while Idle still runs.
 	pollMu sync.Mutex
 
-	selected bool
+	mailbox  store.MailboxID // the selected one, or empty
 	readOnly bool
 	// view is what the client has been told is in the mailbox. A message's
 	// sequence number is its index plus one, so view may only change along with
@@ -93,7 +101,10 @@ type session struct {
 	told store.State
 }
 
-var _ imapserver.Session = (*session)(nil)
+var (
+	_ imapserver.SessionMove      = (*session)(nil)
+	_ imapserver.SessionNamespace = (*session)(nil)
+)
 
 func (s *session) Close() error {
 	s.cancel()
@@ -116,15 +127,7 @@ func (s *session) Login(username, password string) error {
 	if err != nil {
 		return err
 	}
-	mailboxes, _, err := account.Mailboxes(s.ctx)
-	if err != nil {
-		return err
-	}
-	i := slices.IndexFunc(mailboxes, func(m store.Mailbox) bool { return m.Role == store.Inbox })
-	if i < 0 {
-		return store.ErrNoMailbox
-	}
-	s.account, s.inbox = account, mailboxes[i].ID
+	s.account = account
 	go s.keepChecking(username, password, from, again)
 	return nil
 }
@@ -154,22 +157,23 @@ func (s *session) keepChecking(username, password string, from netip.Addr, again
 }
 
 func (s *session) Select(name string, options *imap.SelectOptions) (*imap.SelectData, error) {
-	if err := checkInbox(name); err != nil {
-		return nil, err
-	}
-	mailbox, view, state, err := s.load()
+	f, err := s.find(name)
 	if err != nil {
-		return nil, err
+		return nil, imapError(err)
 	}
-	s.selected = true
-	s.readOnly = options.ReadOnly
-	s.view, s.nextUID, s.told = view, mailbox.UIDNext, state
+	view, state, err := s.account.Index(s.ctx, f.ID)
+	if err != nil {
+		return nil, imapError(err)
+	}
+	s.mailbox, s.readOnly = f.ID, options.ReadOnly
+	// More mail may have arrived since find.
+	s.view, s.nextUID, s.told = view, max(f.UIDNext, afterLast(view)), state
 
 	data := &imap.SelectData{
 		Flags:       systemFlags,
 		NumMessages: uint32(len(s.view)),
 		UIDNext:     imap.UID(s.nextUID),
-		UIDValidity: mailbox.UIDValidity,
+		UIDValidity: f.UIDValidity,
 	}
 	if !s.readOnly {
 		data.PermanentFlags = append(slices.Clone(systemFlags), imap.FlagWildcard)
@@ -177,23 +181,6 @@ func (s *session) Select(name string, options *imap.SelectOptions) (*imap.Select
 	unseen := slices.IndexFunc(s.view, func(msg store.IndexEntry) bool { return !hasFlag(msg, imap.FlagSeen) })
 	data.FirstUnseenSeqNum = uint32(unseen + 1)
 	return data, nil
-}
-
-// load returns the INBOX and what is in it.
-func (s *session) load() (store.Mailbox, []store.IndexEntry, store.State, error) {
-	mailboxes, _, err := s.account.Mailboxes(s.ctx)
-	if err != nil {
-		return store.Mailbox{}, nil, store.State{}, err
-	}
-	i := slices.IndexFunc(mailboxes, func(m store.Mailbox) bool { return m.ID == s.inbox })
-	if i < 0 {
-		return store.Mailbox{}, nil, store.State{}, store.ErrNoMailbox
-	}
-	mailbox := mailboxes[i]
-	index, state, err := s.account.Index(s.ctx, s.inbox)
-	// More mail may have arrived between the two calls.
-	mailbox.UIDNext = max(mailbox.UIDNext, afterLast(index))
-	return mailbox, index, state, err
 }
 
 // afterLast returns the UID after the last one in an index.
@@ -205,82 +192,28 @@ func afterLast(index []store.IndexEntry) store.UID {
 }
 
 func (s *session) Unselect() error {
-	s.selected, s.view = false, nil
+	s.mailbox, s.view = "", nil
 	return nil
-}
-
-func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, _ *imap.ListOptions) error {
-	if len(patterns) == 0 { // the client is asking for the delimiter
-		return w.WriteList(&imap.ListData{Attrs: []imap.MailboxAttr{imap.MailboxAttrNoSelect}, Delim: delimiter})
-	}
-	for _, pattern := range patterns {
-		if imapserver.MatchList(inbox, delimiter, ref, pattern) {
-			return w.WriteList(&imap.ListData{Mailbox: inbox, Delim: delimiter})
-		}
-	}
-	return nil
-}
-
-func (s *session) Status(name string, options *imap.StatusOptions) (*imap.StatusData, error) {
-	if err := checkInbox(name); err != nil {
-		return nil, err
-	}
-	mailbox, index, _, err := s.load()
-	if err != nil {
-		return nil, err
-	}
-	var count, recent, unseen, deleted uint32
-	var size int64
-	for _, msg := range index {
-		count++
-		size += msg.Size
-		if !hasFlag(msg, imap.FlagSeen) {
-			unseen++
-		}
-		if hasFlag(msg, imap.FlagDeleted) {
-			deleted++
-		}
-	}
-
-	data := &imap.StatusData{Mailbox: inbox}
-	if options.NumMessages {
-		data.NumMessages = &count
-	}
-	if options.NumRecent {
-		data.NumRecent = &recent
-	}
-	if options.NumUnseen {
-		data.NumUnseen = &unseen
-	}
-	if options.NumDeleted {
-		data.NumDeleted = &deleted
-	}
-	if options.Size {
-		data.Size = &size
-	}
-	if options.UIDNext {
-		data.UIDNext = imap.UID(mailbox.UIDNext)
-	}
-	if options.UIDValidity {
-		data.UIDValidity = mailbox.UIDValidity
-	}
-	return data, nil
 }
 
 // Poll tells the client what changed since it last heard from us.
 func (s *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
 	s.pollMu.Lock()
 	defer s.pollMu.Unlock()
-	if !s.selected {
+	if s.mailbox == "" {
 		return nil
 	}
-	if state, err := s.account.State(s.ctx); err != nil {
-		return err
-	} else if state == s.told {
-		return nil
-	}
-	index, state, err := s.account.Index(s.ctx, s.inbox)
+	latest, err := s.account.State(s.ctx)
 	if err != nil {
+		return err
+	} else if latest == s.told {
+		return nil
+	}
+	index, state, err := s.account.Index(s.ctx, s.mailbox)
+	if errors.Is(err, store.ErrNoMailbox) {
+		// The folder has been deleted. To the client, it becomes empty.
+		index, state = nil, latest
+	} else if err != nil {
 		return err
 	}
 	current := make(map[store.UID]store.IndexEntry, len(index))
@@ -332,7 +265,7 @@ func (s *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
 }
 
 func (s *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
-	if !s.selected {
+	if s.mailbox == "" {
 		<-stop
 		return nil
 	}
@@ -444,7 +377,7 @@ func writeMessage(w *imapserver.FetchResponseWriter, msg store.IndexEntry, envel
 		w.WriteBodyStructure(imapserver.ExtractBodyStructure(bytes.NewReader(raw)))
 	}
 	for _, section := range options.BodySection {
-		body := imapserver.ExtractBodySection(bytes.NewReader(raw), section)
+		body := bodySection(raw, section)
 		bw := w.WriteBodySection(section, int64(len(body)))
 		_, writeErr := bw.Write(body)
 		if err := bw.Close(); writeErr == nil {
@@ -456,6 +389,23 @@ func writeMessage(w *imapserver.FetchResponseWriter, msg store.IndexEntry, envel
 		}
 	}
 	return w.Close()
+}
+
+// bodySection returns a part of a message, or all of it.
+func bodySection(raw []byte, section *imap.FetchItemBodySection) []byte {
+	if len(section.Part) > 0 || section.Specifier != imap.PartSpecifierNone {
+		return imapserver.ExtractBodySection(bytes.NewReader(raw), section)
+	}
+	// The library would rewrite the line endings in the header, and return nothing
+	// if the header is malformed. A client that asks for everything must get the
+	// message as it is.
+	if p := section.Partial; p != nil {
+		raw = raw[min(max(p.Offset, 0), int64(len(raw))):]
+		if p.Size >= 0 {
+			raw = raw[:min(p.Size, int64(len(raw)))]
+		}
+	}
+	return raw
 }
 
 func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, change *imap.StoreFlags, _ *imap.StoreOptions) error {
@@ -480,7 +430,7 @@ func (s *session) updateFlags(indexes []int, op imap.StoreFlagsOp, flags []imap.
 	keywords, deleted := storeFlags(flags)
 	updates := make([]store.EmailUpdate, len(indexes))
 	for j, i := range indexes {
-		u := store.EmailUpdate{ID: s.view[i].ID}
+		u := store.EmailUpdate{ID: s.view[i].ID, IfPlaced: s.placement(i)}
 		switch op {
 		case imap.StoreFlagsAdd:
 			u.AddKeywords = keywords
@@ -490,7 +440,7 @@ func (s *session) updateFlags(indexes []int, op imap.StoreFlagsOp, flags []imap.
 			u.SetKeywords = &keywords
 		}
 		if deleted || op == imap.StoreFlagsSet {
-			u.SetDeleted = map[store.MailboxID]bool{s.inbox: deleted && op != imap.StoreFlagsDel}
+			u.SetDeleted = map[store.MailboxID]bool{s.mailbox: deleted && op != imap.StoreFlagsDel}
 		}
 		updates[j] = u
 	}
@@ -498,20 +448,17 @@ func (s *session) updateFlags(indexes []int, op imap.StoreFlagsOp, flags []imap.
 	results, err := s.account.Update(s.ctx, updates)
 	for j, result := range results {
 		if result.Err != nil {
-			if !errors.Is(result.Err, store.ErrNoEmail) {
-				err = cmp.Or(err, result.Err)
-			}
 			continue // if the message is gone, the next Poll says so
 		}
 		msg := &s.view[indexes[j]]
 		msg.Keywords = result.Email.Keywords
 		for _, p := range result.Email.Placements {
-			if p.Mailbox == s.inbox && p.UID == msg.UID {
+			if p.Mailbox == s.mailbox && p.UID == msg.UID {
 				msg.Deleted = p.Deleted
 			}
 		}
 	}
-	return err
+	return firstError(results, err)
 }
 
 func (s *session) Expunge(_ *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
@@ -525,8 +472,10 @@ func (s *session) Expunge(_ *imapserver.ExpungeWriter, uids *imap.UIDSet) error 
 			given[s.view[i].UID] = true
 		}
 	}
-	index, _, err := s.account.Index(s.ctx, s.inbox)
-	if err != nil {
+	index, _, err := s.account.Index(s.ctx, s.mailbox)
+	if errors.Is(err, store.ErrNoMailbox) {
+		return nil // the folder has been deleted, and the messages with it
+	} else if err != nil {
 		return err
 	}
 	var ids []store.EmailID
@@ -536,7 +485,7 @@ func (s *session) Expunge(_ *imapserver.ExpungeWriter, uids *imap.UIDSet) error 
 		}
 	}
 	// The library calls Poll next, which tells the client.
-	return s.account.Expunge(s.ctx, s.inbox, ids)
+	return s.account.Expunge(s.ctx, s.mailbox, ids)
 }
 
 // resolve returns the indexes in the view of the messages in a number set.
@@ -587,26 +536,6 @@ func (s *session) matcher(numSet imap.NumSet) func(i int) bool {
 	}
 }
 
-// The commands below need folders other than INBOX, or a way to add messages,
-// and there is neither yet.
-
-func (s *session) Create(string, *imap.CreateOptions) error { return errNotSupported }
-
-func (s *session) Delete(string) error { return errNotSupported }
-
-func (s *session) Rename(string, string, *imap.RenameOptions) error { return errNotSupported }
-
-func (s *session) Copy(imap.NumSet, string) (*imap.CopyData, error) { return nil, errNotSupported }
-
-func (s *session) Append(string, imap.LiteralReader, *imap.AppendOptions) (*imap.AppendData, error) {
-	return nil, errNotSupported
-}
-
-// Subscribe succeeds for INBOX, which always counts as subscribed.
-func (s *session) Subscribe(name string) error { return checkInbox(name) }
-
-func (s *session) Unsubscribe(string) error { return errNotSupported }
-
 var (
 	errNotSupported = &imap.Error{
 		Type: imap.StatusResponseTypeNo,
@@ -620,19 +549,53 @@ var (
 	}
 	errReadOnly = &imap.Error{
 		Type: imap.StatusResponseTypeNo,
-		Text: "Mailbox is open read-only",
+		Text: "Folder is open read-only",
+	}
+	errTryCreate = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeTryCreate,
+		Text: "No such folder",
+	}
+	errTooBig = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeTooBig,
+		Text: "The message is too large",
+	}
+	errSameFolder = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeCannot,
+		Text: "The messages are already in this folder",
+	}
+	errBadName = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeCannot,
+		Text: "Folders can't have this name",
+	}
+	errUseAttr = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: "USEATTR", // RFC 6154
+		Text: "Can't use a folder for this, or another one is used for it already",
 	}
 )
 
-func checkInbox(name string) error {
-	if strings.EqualFold(name, inbox) {
-		return nil
+// imapError returns the response for an error of the store that the user can do
+// something about, and other errors as they are.
+func imapError(err error) error {
+	for target, resp := range map[error]imap.Error{
+		store.ErrNoMailbox:       {Code: imap.ResponseCodeNonExistent, Text: "No such folder"},
+		store.ErrMailboxExists:   {Code: imap.ResponseCodeAlreadyExists, Text: "There is a folder with this name"},
+		store.ErrMailboxName:     {Code: imap.ResponseCodeCannot, Text: errBadName.Text},
+		store.ErrMailboxParent:   {Code: imap.ResponseCodeCannot, Text: "Can't move a folder there"},
+		store.ErrMailboxInbox:    {Code: imap.ResponseCodeCannot, Text: "INBOX can't be deleted"},
+		store.ErrMailboxChildren: {Code: imap.ResponseCodeHasChildren, Text: "Delete the folders in it first"},
+		store.ErrAccountFull:     {Code: imap.ResponseCodeOverQuota, Text: "There is no room for this message"},
+	} {
+		if errors.Is(err, target) {
+			resp.Type = imap.StatusResponseTypeNo
+			return &resp
+		}
 	}
-	return &imap.Error{
-		Type: imap.StatusResponseTypeNo,
-		Code: imap.ResponseCodeNonExistent,
-		Text: "No such mailbox",
-	}
+	return err
 }
 
 // systemKeywords are the keywords that IMAP has its own names for.

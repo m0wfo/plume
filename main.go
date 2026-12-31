@@ -107,7 +107,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	defer imapListener.Close()
 
 	smtpServer := smtpd.New(st, cfg.Hostname, cfg.MaxMessageBytes, log)
-	imapServer := imapd.New(st, checker, log)
+	imapServer := imapd.New(st, checker, cfg.MaxMessageBytes, log)
 
 	failed := make(chan error, 2)
 	go func() { failed <- smtpServer.Serve(smtpListener) }()

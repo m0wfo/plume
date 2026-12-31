@@ -151,56 +151,105 @@ var errRepeated = errors.New("delivered before")
 // identical ones on purpose.
 func (a *Account) Deliver(ctx context.Context, d Delivery) (Email, error) {
 	envelope := parseEnvelope(d.Message)
-	base := EmailRecord{
+	raw := slices.Concat(d.Trace, d.Message)
+	email := a.newEmail(envelope, raw)
+	if len(envelope.MessageID) > 0 {
+		email.DeliveryKey = hash(d.Sender, string(d.Message))
+	}
+	var repeated Email
+	added, err := a.add(ctx, email, raw, false, func(t *txn) (*MailboxRecord, error) {
+		if email.DeliveryKey != "" {
+			earlier, err := t.tx.EmailsByDeliveryKey(ctx, email.DeliveryKey)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range earlier {
+				if email.ReceivedAt.Sub(e.ReceivedAt) < repeatWindow {
+					repeated = e.Email
+					return nil, errRepeated
+				}
+			}
+		}
+		i := slices.IndexFunc(t.mailboxes, func(m *MailboxRecord) bool { return m.Role == Inbox })
+		if i < 0 {
+			return nil, ErrNoMailbox
+		}
+		return t.mailboxes[i], nil
+	})
+	if errors.Is(err, errRepeated) {
+		return repeated, nil
+	}
+	return added, err
+}
+
+// NewEmail is a message that the user adds, such as a draft or a copy of a sent
+// one.
+type NewEmail struct {
+	Mailbox    MailboxID
+	Message    []byte
+	ReceivedAt time.Time // zero for now
+	Keywords   []Keyword
+	Deleted    bool // IMAP's \Deleted
+}
+
+// Add files a message in a mailbox, exactly as it is. It returns ErrNoMailbox, or
+// ErrAccountFull if there is no room. Adding the same message again makes another
+// email.
+func (a *Account) Add(ctx context.Context, n NewEmail) (Email, error) {
+	email := a.newEmail(parseEnvelope(n.Message), n.Message)
+	email.Keywords = EmailUpdate{AddKeywords: n.Keywords}.keywords(nil)
+	if !n.ReceivedAt.IsZero() {
+		email.ReceivedAt = n.ReceivedAt.UTC().Truncate(time.Millisecond)
+	}
+	return a.add(ctx, email, n.Message, n.Deleted, func(t *txn) (*MailboxRecord, error) {
+		if m := t.mailbox(n.Mailbox); m != nil {
+			return m, nil
+		}
+		return nil, ErrNoMailbox
+	})
+}
+
+// newEmail returns the record of a raw message that arrives now. It is in no
+// mailbox yet.
+func (a *Account) newEmail(envelope Envelope, raw []byte) EmailRecord {
+	return EmailRecord{
 		Email: Email{
 			ID:         EmailID(newID("m")),
 			Blob:       BlobID(newID("b")),
-			Size:       int64(len(d.Trace) + len(d.Message)),
+			Size:       int64(len(raw)),
 			ReceivedAt: a.now(),
 			Envelope:   envelope.limit(),
 		},
 		ThreadKeys:    threadKeys(envelope),
 		ThreadSubject: threadSubject(envelope.Subject),
 	}
-	if len(envelope.MessageID) > 0 {
-		base.DeliveryKey = hash(d.Sender, string(d.Message))
-	}
+}
 
+// add saves a new email in the mailbox that target returns, marked \Deleted or
+// not. If target fails, nothing is saved.
+func (a *Account) add(ctx context.Context, base EmailRecord, raw []byte, deleted bool, target func(t *txn) (*MailboxRecord, error)) (Email, error) {
 	// The raw message goes first, so that no email ever lacks one.
 	key := a.blobKey(base.Blob)
-	raw := slices.Concat(d.Trace, d.Message)
 	if err := a.blobs.Put(ctx, key, bytes.NewReader(raw), base.Size); err != nil {
 		return Email{}, err
 	}
 	var result Email
 	err := a.write(ctx, func(t *txn) error {
-		email := base
-		if email.DeliveryKey != "" {
-			earlier, err := t.tx.EmailsByDeliveryKey(ctx, email.DeliveryKey)
-			if err != nil {
-				return err
-			}
-			for _, e := range earlier {
-				if email.ReceivedAt.Sub(e.ReceivedAt) < repeatWindow {
-					result = e.Email
-					return errRepeated
-				}
-			}
+		m, err := target(t)
+		if err != nil {
+			return err
 		}
-		if t.account.UsedBytes+email.Size > a.quota {
+		if t.account.UsedBytes+base.Size > a.quota {
 			return ErrAccountFull
 		}
-		i := slices.IndexFunc(t.mailboxes, func(m *MailboxRecord) bool { return m.Role == Inbox })
-		if i < 0 {
-			return ErrNoMailbox
-		}
-
-		var err error
+		email := base
 		if email.Thread, err = t.findThread(ctx, email); err != nil {
 			return err
 		}
 		t.account.UsedBytes += email.Size
-		email.Placements = []Placement{t.place(t.mailboxes[i])}
+		placement := t.place(m)
+		placement.Deleted = deleted
+		email.Placements = []Placement{placement}
 		if err := t.putEmail(ctx, EmailRecord{}, email); err != nil {
 			return err
 		}
@@ -209,12 +258,12 @@ func (a *Account) Deliver(ctx context.Context, d Delivery) (Email, error) {
 		result = email.Email
 		return nil
 	})
-	if errors.Is(err, errRepeated) || errors.Is(err, ErrAccountFull) {
-		// Nothing refers to the raw message. If deleting it fails, it only wastes
-		// space.
-		_ = a.blobs.Delete(ctx, key)
-	}
-	if err != nil && !errors.Is(err, errRepeated) {
+	if err != nil {
+		if errors.Is(err, errRepeated) || errors.Is(err, ErrAccountFull) || errors.Is(err, ErrNoMailbox) {
+			// Nothing refers to the raw message. If deleting it fails, it only wastes
+			// space.
+			_ = a.blobs.Delete(ctx, key)
+		}
 		return Email{}, err
 	}
 	return result, nil
@@ -240,6 +289,11 @@ type EmailUpdate struct {
 	// IfUnchangedSince makes the update fail with ErrChanged if the email has a
 	// later change. 0 is no condition.
 	IfUnchangedSince ModSeq
+	// IfPlaced makes the update fail with ErrNoEmail unless the email is in this
+	// mailbox under this UID. An IMAP client knows the email only by that, and
+	// someone else may have moved it since. Deleted is ignored, and the zero value
+	// is no condition.
+	IfPlaced Placement
 
 	SetKeywords    *[]Keyword // replaces all of them, before the next two
 	RemoveKeywords []Keyword
@@ -250,7 +304,8 @@ type EmailUpdate struct {
 	// even if it is also to be removed from there.
 	RemoveFrom []MailboxID
 	AddTo      []MailboxID
-	// SetDeleted sets or clears \Deleted in the mailboxes that the email is in.
+	// SetDeleted sets or clears \Deleted in the mailboxes that the email is in
+	// after the change.
 	SetDeleted map[MailboxID]bool
 }
 
@@ -301,6 +356,11 @@ func (t *txn) update(ctx context.Context, u EmailUpdate) (Email, error) {
 	}
 	if u.IfUnchangedSince != 0 && old.Changed > u.IfUnchangedSince {
 		return Email{}, ErrChanged
+	}
+	if u.IfPlaced.Mailbox != "" && !slices.ContainsFunc(old.Placements, func(p Placement) bool {
+		return p.Mailbox == u.IfPlaced.Mailbox && p.UID == u.IfPlaced.UID
+	}) {
+		return Email{}, ErrNoEmail
 	}
 	for _, id := range u.AddTo {
 		if t.mailbox(id) == nil {

@@ -110,10 +110,10 @@ func (s *Store) SetUsers(ctx context.Context, users []User) error {
 	return nil
 }
 
-// AddAccount creates an account with an address and an INBOX, unless the address
-// has one already. If a login is given, only that user can sign in to it, and if
-// the login has an account with another address, that one gets the new address.
-// Repeating it is safe, and completes a call that failed.
+// AddAccount creates an account with an address and its first mailboxes, unless
+// the address has one already. If a login is given, only that user can sign in to
+// it, and if the login has an account with another address, that one gets the new
+// address. Repeating it is safe, and completes a call that failed.
 func (s *Store) AddAccount(ctx context.Context, address string, login Login) (AccountID, error) {
 	address = normalize(address)
 	entry, err := s.addEntry(ctx, address, login)

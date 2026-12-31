@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"math/rand/v2"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -230,6 +231,8 @@ func testUpdate(t *testing.T, backend store.Backend) {
 	wantErr(t, err, store.ErrNoMailbox)
 	_, err = update(t, a, store.EmailUpdate{ID: "m0"})
 	wantErr(t, err, store.ErrNoEmail)
+	_, err = update(t, a, store.EmailUpdate{ID: email.ID, IfPlaced: store.Placement{Mailbox: inbox, UID: 9}, RemoveFrom: []store.MailboxID{inbox}})
+	wantErr(t, err, store.ErrNoEmail)
 	if after := must[store.State](t)(a.State(t.Context())); after != before {
 		t.Error("a refused update changed something")
 	}
@@ -247,6 +250,51 @@ func testUpdate(t *testing.T, backend store.Backend) {
 	}
 	if len(index(t, a, inbox)) != 0 || len(index(t, a, work.ID)) != 1 {
 		t.Error("Expunge must remove the email from INBOX only")
+	}
+}
+
+func TestAdd(t *testing.T) { eachBackend(t, testAdd) }
+
+func testAdd(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 100)
+	ctx := t.Context()
+	work := must[store.Mailbox](t)(a.CreateMailbox(ctx, store.NewMailbox{Name: "Work"}))
+	message := "Message-ID: <1@x>\nSubject: Hello\n\nHi\n"
+	add := store.NewEmail{
+		Mailbox:    work.ID,
+		Message:    []byte(message),
+		ReceivedAt: time.Date(2020, 2, 3, 4, 5, 6, 7, time.FixedZone("", 3600)),
+		Keywords:   []store.Keyword{"$Seen", "b", "B"},
+		Deleted:    true,
+	}
+	first := must[store.Email](t)(a.Add(ctx, add))
+	if want := []store.Placement{{Mailbox: work.ID, UID: 1, Deleted: true}}; !slices.Equal(first.Placements, want) {
+		t.Errorf("placements = %v", first.Placements)
+	}
+	if !slices.Equal(first.Keywords, []store.Keyword{"$seen", "b"}) || first.Envelope.Subject != "Hello" ||
+		!first.ReceivedAt.Equal(time.Date(2020, 2, 3, 3, 5, 6, 0, time.UTC)) {
+		t.Errorf("email = %+v", first)
+	}
+	if raw := must[string](t)(readRaw(t, a, first.ID)); raw != message {
+		t.Errorf("message was changed: %q", raw)
+	}
+	stored, _, err := a.Emails(ctx, []store.EmailID{first.ID})
+	if err != nil || !reflect.DeepEqual(stored[0].Placements, first.Placements) || stored[0].Changed != first.Changed {
+		t.Errorf("stored %+v, %v, want %+v", stored, err, first)
+	}
+
+	// Unlike a delivery, the same message can be added twice.
+	second := must[store.Email](t)(a.Add(ctx, add))
+	if second.ID == first.ID || second.Thread != first.Thread || second.Placements[0].UID != 2 {
+		t.Errorf("second = %+v", second)
+	}
+	_, err = a.Add(ctx, add)
+	wantErr(t, err, store.ErrAccountFull)
+	add.Mailbox = "f0"
+	_, err = a.Add(ctx, add)
+	wantErr(t, err, store.ErrNoMailbox)
+	if n := len(index(t, a, work.ID)); n != 2 {
+		t.Errorf("%d emails, want 2", n)
 	}
 }
 
@@ -511,7 +559,10 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 
 	state := must[store.State](t)(a.State(ctx))
 	knownEmails := make(map[store.EmailID]store.Email)
-	knownMailboxes := map[store.MailboxID]store.Mailbox{mailboxes(t, a)[0].ID: mailboxes(t, a)[0]}
+	knownMailboxes := make(map[store.MailboxID]store.Mailbox)
+	for _, m := range mailboxes(t, a) {
+		knownMailboxes[m.ID] = m
+	}
 	lastUID := make(map[store.MailboxID]store.UID)
 	uidOwner := make(map[string]store.EmailID)
 	pick := func() store.MailboxID {
@@ -531,6 +582,11 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 			}
 		}
 		switch n := rng.IntN(20); {
+		case n == 0:
+			email, err := a.Add(ctx, store.NewEmail{Mailbox: pick(), Message: []byte("Subject: x\r\n\r\n"), Keywords: []store.Keyword{store.Draft}})
+			if err != nil || len(email.Placements) != 1 {
+				t.Fatal(email, err)
+			}
 		case n < 8:
 			deliver(t, a, fmt.Sprintf("Message-ID: <%d@x>", step), fmt.Sprintf("References: <%d@x>", rng.IntN(step+1)))
 		case n < 10:
