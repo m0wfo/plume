@@ -1,10 +1,12 @@
 package imapd_test
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"github.com/m0wfo/plume/internal/imapd"
 	"github.com/m0wfo/plume/internal/smtpd"
 	"github.com/m0wfo/plume/internal/store"
+	"github.com/m0wfo/plume/internal/store/memory"
 )
 
 const (
@@ -34,9 +37,21 @@ type servers struct{ smtpAddr, imapAddr string }
 // authFunc checks passwords in tests.
 type authFunc func(password string) (time.Time, error)
 
-func (f authFunc) Check(_, password string, _ netip.Addr) (time.Time, error) { return f(password) }
+type authenticator struct {
+	*store.Store
+	check authFunc
+}
 
-// start runs both servers with mailboxes for Alice and Bob, whose password is
+func (a authenticator) Check(ctx context.Context, address, password string, _ netip.Addr) (store.AccountID, time.Time, error) {
+	again, err := a.check(password)
+	if err != nil {
+		return "", again, err
+	}
+	id, err := a.ByAddress(ctx, address)
+	return id, again, err
+}
+
+// start runs both servers with accounts for Alice and Bob, whose password is
 // "secret".
 func start(t *testing.T, quota int64) servers {
 	t.Helper()
@@ -51,9 +66,14 @@ func start(t *testing.T, quota int64) servers {
 func startWith(t *testing.T, quota int64, check authFunc) servers {
 	t.Helper()
 	log := slog.New(slog.DiscardHandler)
-	st := store.New([]string{alice, bob}, quota)
+	st := store.New(memory.New(), quota)
+	for _, address := range []string{alice, bob} {
+		if _, err := st.AddAccount(t.Context(), address, store.Login{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	smtpServer := smtpd.New(st, "mx.example.com", 1000, log)
-	imapServer := imapd.New(st, check, log)
+	imapServer := imapd.New(st, authenticator{st, check}, log)
 
 	listen := func() net.Listener {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -166,8 +186,6 @@ func TestSMTPRefusals(t *testing.T) {
 	wantSMTPCode(t, s.trySend(hello, "someone@elsewhere.example"), 550)
 	wantSMTPCode(t, s.trySend(hello+strings.Repeat("x\r\n", 1000), alice), 552)
 
-	// Fill Alice's mailbox. Mail for both must then reach neither, or the sender
-	// would retry and Bob would get it twice.
 	var err error
 	for range 10 {
 		if err = s.trySend(hello, alice); err != nil {
@@ -175,9 +193,15 @@ func TestSMTPRefusals(t *testing.T) {
 		}
 	}
 	wantSMTPCode(t, err, 452)
-	wantSMTPCode(t, s.trySend(hello, bob, alice), 452)
-	if n := s.count(t, bob); n != 0 {
-		t.Errorf("Bob has %d messages, want 0", n)
+
+	// Bob has room. The sender must try again because of Alice, but Bob must not
+	// get the message twice.
+	msg := "Message-ID: <1@example.org>\r\n" + hello
+	for range 2 {
+		wantSMTPCode(t, s.trySend(msg, bob, alice), 452)
+	}
+	if n := s.count(t, bob); n != 1 {
+		t.Errorf("Bob has %d messages, want 1", n)
 	}
 }
 
@@ -364,5 +388,61 @@ func TestSearch(t *testing.T) {
 		} else if got := data.AllUIDs(); !slices.Equal(got, tt.want) {
 			t.Errorf("%s: got %v, want %v", name, got, tt.want)
 		}
+	}
+}
+
+func TestFlags(t *testing.T) {
+	s := start(t, 1<<20)
+	s.send(t, hello, alice)
+	c := s.open(t, alice, nil)
+	for _, tt := range []struct {
+		op          imap.StoreFlagsOp
+		flags, want []imap.Flag
+	}{
+		{imap.StoreFlagsAdd, []imap.Flag{`\sEEN`, "$Work", `\Deleted`}, []imap.Flag{"$work", `\Deleted`, `\Seen`}},
+		{imap.StoreFlagsDel, []imap.Flag{`\Deleted`, "$WORK"}, []imap.Flag{`\Seen`}},
+		{imap.StoreFlagsAdd, []imap.Flag{`\Deleted`}, []imap.Flag{`\Deleted`, `\Seen`}},
+		{imap.StoreFlagsSet, []imap.Flag{`\Flagged`, `\Answered`, `\Draft`}, []imap.Flag{`\Answered`, `\Draft`, `\Flagged`}},
+		{imap.StoreFlagsSet, nil, nil},
+	} {
+		for _, get := range []func() ([]*imapclient.FetchMessageBuffer, error){
+			c.Store(imap.SeqSetNum(1), &imap.StoreFlags{Op: tt.op, Flags: tt.flags}, nil).Collect,
+			c.Fetch(imap.SeqSetNum(1), &imap.FetchOptions{Flags: true}).Collect,
+		} {
+			msgs, err := get()
+			if err != nil || len(msgs) != 1 {
+				t.Fatalf("got %d messages, %v", len(msgs), err)
+			}
+			got := msgs[0].Flags
+			slices.Sort(got)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("after %v %v: got %v, want %v", tt.op, tt.flags, got, tt.want)
+			}
+		}
+	}
+}
+
+// A client may ask for a message that another one has just deleted.
+func TestFetchAfterExpungeElsewhere(t *testing.T) {
+	s := start(t, 1<<20)
+	s.send(t, hello, alice)
+	a, b := s.open(t, alice, nil), s.open(t, alice, nil)
+	options := &imap.FetchOptions{
+		Envelope: true, InternalDate: true, RFC822Size: true, BodyStructure: &imap.FetchItemBodyStructure{},
+		BodySection: []*imap.FetchItemBodySection{{Peek: true}},
+	}
+	before := fetch(t, b, imap.SeqSetNum(1), options)
+
+	if err := a.Store(imap.SeqSetNum(1), &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Expunge().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if after := fetch(t, b, imap.SeqSetNum(1), options); !reflect.DeepEqual(after, before) {
+		t.Errorf("got %+v, want %+v", after[0], before[0])
+	}
+	if env := before[0].Envelope; env.Subject != "Hello" || env.From[0].Addr() != "carol@example.org" || env.From[0].Name != "Carol" {
+		t.Errorf("envelope = %+v", env)
 	}
 }
