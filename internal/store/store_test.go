@@ -207,6 +207,35 @@ func testThreads(t *testing.T, backend store.Backend) {
 	}
 }
 
+func TestAddMessageID(t *testing.T) { testservers.Each(t, testAddMessageID) }
+
+func testAddMessageID(t *testing.T, backend store.Backend) {
+	ctx := t.Context()
+	_, a := open(t, backend, 1<<20)
+	var references strings.Builder
+	for i := range 200 { // more than are kept
+		fmt.Fprintf(&references, " <r%d@x>", i)
+	}
+	sent := deliver(t, a, "Message-ID: <own@x>", "References:"+references.String(), "Subject: Lunch")
+	before := must[store.State](t)(a.State(ctx))
+	for range 2 {
+		if !must[bool](t)(a.AddMessageID(ctx, "own@x", "seen@x")) {
+			t.Error("the email wasn't found")
+		}
+	}
+	if must[bool](t)(a.AddMessageID(ctx, "r199@x", "other@x")) {
+		t.Error("an email that only refers to a message was taken for it")
+	}
+	if after := must[store.State](t)(a.State(ctx)); after != before {
+		t.Errorf("state = %v, want %v, because clients can't see a difference", after, before)
+	}
+	for _, id := range []string{"seen@x", "own@x"} {
+		if reply := deliver(t, a, "In-Reply-To: <"+id+">", "Subject: Re: Lunch", "X: "+id); reply.Thread != sent.Thread {
+			t.Errorf("a reply to %s is in another thread", id)
+		}
+	}
+}
+
 func TestUpdate(t *testing.T) { testservers.Each(t, testUpdate) }
 
 func testUpdate(t *testing.T, backend store.Backend) {

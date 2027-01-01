@@ -1,6 +1,7 @@
 # plume
 
-A small mail server in one Go binary. It receives mail over SMTP and serves it over IMAP and JMAP. It keeps mail in
+A small mail server in one Go binary. It receives mail over SMTP, serves it over IMAP and JMAP, and sends it through
+[Resend](https://resend.com). It keeps mail in
 [DocumentDB](https://github.com/documentdb/documentdb) and an S3-compatible bucket, or in memory to try it out.
 
 ## Run
@@ -38,7 +39,7 @@ printf 'From: bob@example.org\nTo: alice@example.com\nSubject: Hello\n\nLunch to
 curl 'imap://127.0.0.1:1143/INBOX;MAILINDEX=1' -u alice@example.com
 ```
 
-[JMAP](#jmap) is at `http://127.0.0.1:8080`.
+[JMAP](#jmap) is at `http://127.0.0.1:8080`. To send mail too, [set up Resend](#sending-mail).
 
 ## Options
 
@@ -49,6 +50,7 @@ Each option is a flag or an environment variable. The flag wins if both are set.
 | `--config` | `PLUME_CONFIG` | required | The file with the identity provider and the [users](#users) |
 | none | `PLUME_OIDC_CLIENT_SECRET` | required | plume's client secret there. It is not a flag, because other users on the machine can see those |
 | none | `PLUME_DATABASE_URI` | none | The `mongodb://` URI of the database. It is not a flag, because it has a password in it |
+| none | `PLUME_RESEND_API_KEY` | none | The key for [sending mail](#sending-mail). It is not a flag either |
 | `--database-prefix` | `PLUME_DATABASE_PREFIX` | `plume` | What the names of plume's databases begin with |
 | `--s3-bucket` | `PLUME_S3_BUCKET` | none | The bucket for raw messages |
 | `--s3-endpoint` | `PLUME_S3_ENDPOINT` | AWS | The URL of the object store, if it isn't AWS |
@@ -57,7 +59,9 @@ Each option is a flag or an environment variable. The flag wins if both are set.
 | `--imap-proxy` | `PLUME_IMAP_PROXY` | `none` | What handles TLS in front of IMAP. See [TLS](#tls) |
 | `--jmap-addr` | `PLUME_JMAP_ADDR` | `127.0.0.1:8080` | Where to serve [JMAP](#jmap). It has to be on this machine unless `--jmap-proxy` is set |
 | `--jmap-proxy` | `PLUME_JMAP_PROXY` | `none` | What handles TLS in front of JMAP. See [TLS](#tls) |
-| `--hostname` | `PLUME_HOSTNAME` | `localhost` | The name that the SMTP server gives for itself |
+| `--submission-addr` | `PLUME_SUBMISSION_ADDR` | `127.0.0.1:1465` | Where mail apps [send mail](#sending-mail). It has to be on this machine unless `--submission-proxy` is set |
+| `--submission-proxy` | `PLUME_SUBMISSION_PROXY` | `none` | What handles TLS in front of it. See [TLS](#tls) |
+| `--hostname` | `PLUME_HOSTNAME` | `localhost` | The name that the SMTP servers give for themselves |
 | `--max-message-bytes` | `PLUME_MAX_MESSAGE_BYTES` | 10 MiB | Larger messages are refused |
 | `--max-mailbox-bytes` | `PLUME_MAX_MAILBOX_BYTES` | 64 MiB | The most mail to keep for each user. Mail that does not fit is refused, and the sender can retry later. Deleted mail doesn't count, but takes up space for another day |
 
@@ -79,6 +83,26 @@ export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=…
   it wait. Creating accounts can wait as long. Raw messages that were left behind are deleted after a day.
 - **Several plume processes** can share the same storage. But if mail arrives through one process, an `IDLE` connection on another
   doesn't report it yet. The client sees it at its next command. JMAP clients hear of it within 5 seconds.
+
+## Sending mail
+
+1. In Resend, [add and verify the domain](https://resend.com/domains) of your users' addresses.
+2. Create an [API key](https://resend.com/api-keys) with **full access**. With one that can only send, sending works, but replies to a new
+   conversation don't join it.
+3. Set it as `PLUME_RESEND_API_KEY`, and start plume. Without it, nobody can send.
+
+Webmail sends over [JMAP](#jmap). Mail apps send over SMTP at `--submission-addr`, with the same address and app password as for IMAP.
+They should use port 465 with TLS from the start, which a [proxy](#tls) has to handle.
+
+- Everyone can send only from their own address.
+- **If sending fails, the user hears at once**, and nothing is queued. Trying again is safe: if the message did go out, Resend recognises it for
+  24 hours. A mail app has to send it with the same `Message-ID` for that.
+- **Bounces don't arrive** in the mailbox yet. They are only in Resend's dashboard.
+- **Resend puts each message together again** from its text, HTML, attachments and header fields. So plume refuses what wouldn't survive that, such as
+  signed or encrypted messages. Resend also refuses [some types of file](https://resend.com/docs/knowledge-base/what-attachment-types-are-not-supported).
+- Resend replaces the `Message-ID`. plume asks for the new one, so that it can tell what a reply belongs to.
+- A message can have 50 recipients. If all of them are in `Bcc`, the sender's own address is in `To`, and gets a copy.
+- Messages between users of the same plume go through Resend as well.
 
 ## Users
 
@@ -117,7 +141,7 @@ the same ones. All but `INBOX` can be renamed or deleted, and are not created ag
 ## JMAP
 
 JMAP is for webmail and other apps that talk JSON over HTTP. plume has the [core](https://www.rfc-editor.org/rfc/rfc8620) and
-[mail](https://www.rfc-editor.org/rfc/rfc8621) standards. Clients start at `/.well-known/jmap`, which leads to everything else:
+[mail](https://www.rfc-editor.org/rfc/rfc8621) standards, and [sends mail](#sending-mail) if Resend is set up. Clients start at `/.well-known/jmap`, which leads to everything else:
 
 ```bash
 curl http://127.0.0.1:8080/.well-known/jmap -u alice@example.com
@@ -125,8 +149,9 @@ curl http://127.0.0.1:8080/.well-known/jmap -u alice@example.com
 
 - **It has** folders, threads, search with highlighted results, reading and changing mail, drafts with attachments, importing, uploads, downloads, and
   a stream of events for live updates.
-- **Left out:** sending mail, sender identities, vacation replies, and push to phones through another service. Clients can see that from the
-  session. Copying between accounts always fails, because every user has one.
+- **Left out:** vacation replies, and push to phones through another service. Clients can see that from the session. Copying between accounts always fails, because every user has one.
+- Each user has one sender identity, which can't be changed. A message can't be sent later or taken back, and submissions are not kept, so
+  clients learn only from the answer whether a message was sent.
 - Searching inside messages reads each one that the other conditions leave over, so it is slow in a large mailbox. Words in quotes have to be together.
 - In one call, folders can't swap names, and a folder can't take the name of one that the call deletes.
 - A message that an IMAP client has marked as deleted, but not removed yet, is not shown.
@@ -154,7 +179,7 @@ The username is the email address and the password is an app password. plume ask
 ## TLS
 
 plume has no TLS. A load balancer or similar has to handle it, and pass the plain connection on. Until you say so with
-`--imap-proxy` and `--jmap-proxy`, plume serves IMAP and JMAP only to its own machine.
+`--imap-proxy`, `--jmap-proxy` and `--submission-proxy`, plume serves IMAP and JMAP and takes mail from apps only on its own machine.
 
 plume limits wrong passwords for each client address, so it has to know that address. Otherwise one attacker could stop everyone from
 signing in on a new device. Choose how the proxy passes it on:
@@ -169,12 +194,12 @@ signing in on a new device. Choose how the proxy passes it on:
 
 The proxy in front of JMAP has to pass on the `Host` header, because the addresses in the session are built from it.
 
-Make sure that only the proxy can reach plume's IMAP and JMAP ports. Mail apps should use port 993 with TLS from the start, because plume
-does not offer `STARTTLS`.
+Make sure that only the proxy can reach plume's IMAP, JMAP and submission ports. Mail apps should use ports 993 and 465 with TLS from the
+start, because plume does not offer `STARTTLS`.
 
 ## What it does and doesn't do
 
-- It accepts mail only for its users, and never relays. If a message to several users fails for one of them, the sender is asked to
+- On the port that receives mail, it accepts mail only for its users, and never relays. If a message to several users fails for one of them, the sender is asked to
   send it again, and the others don't get it twice. This needs a `Message-ID`, which mail servers add.
 - Messages are stored as they arrive, with `Return-Path` and `Received` headers added. HTML and attachments are neither
   blocked nor treated specially.
@@ -188,7 +213,8 @@ does not offer `STARTTLS`.
   SMTP, IMAP or JMAP. The [data model](decisions/0000-data-model.md) explains it.
 - `internal/store/mongodb` keeps accounts and everything about mail except the raw messages, which are in `internal/store/s3`.
   `internal/store/memory` replaces both when plume runs without them. All implement the interfaces in `internal/store/backend.go`.
-- `internal/smtpd` delivers to the store, with [go-smtp](https://github.com/emersion/go-smtp).
+- `internal/smtpd` delivers to the store, and takes mail to send from mail apps, with [go-smtp](https://github.com/emersion/go-smtp).
+- `internal/outbound` sends mail, with [Resend's library](https://github.com/resend/resend-go).
 - `internal/message` takes messages apart: header fields, text and attachments.
 - `internal/auth` checks app passwords.
 - `internal/imapd` serves the store, with [go-imap](https://github.com/emersion/go-imap) v2.
@@ -211,6 +237,7 @@ On Ubuntu 26.04, `mbsync` can't read the test's files in `/tmp` until you allow 
 Every pull request runs it, and there a test that lacks a server or `mbsync` fails instead of being skipped. It covers:
 
 - The store, and every SMTP, IMAP and JMAP test, on DocumentDB and an S3 server as well as in memory.
-- Crashes while mail arrives: plume is killed, the database is killed, or the answer to a commit is lost.
+- Crashes while mail arrives: plume is killed, the database is killed, or the answer to a commit is lost. Also a crash while mail is sent.
+- Sending, with a stand-in for Resend that behaves as its documentation says. Nothing is tested against Resend itself.
 - plume as a separate process: a restart after a crash, and two copies of a mailbox that `mbsync` keeps the same, and a
   JMAP [client library](https://git.sr.ht/~rockorager/go-jmap) that reads mail and saves a draft.

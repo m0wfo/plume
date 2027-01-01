@@ -2,7 +2,7 @@
 
 - **Status:** proposed, 30 December 2026
 - **Scope:** the objects plume stores, where they live, and what the IMAP and JMAP servers can rely on. It does not cover
-  sending mail, search inside message text, a sign-in page, or creating databases.
+  search inside message text, a sign-in page, or creating databases.
 
 ## Summary
 
@@ -247,6 +247,9 @@ or `References`) and has the same subject once prefixes such as `Re:` are remove
 [JMAP suggests](https://datatracker.ietf.org/doc/html/rfc8621#section-3). If it matches two threads, they stay separate,
 because a thread ID can't change without giving the email a new ID.
 
+Resend replaces the message ID of a sent email. plume asks for the new one and adds it to the `threadKeys` of the sender's copy, so that replies
+find it. The message itself stays as it is. If plume stops before that, the first reply starts a new thread.
+
 ## Documents
 
 Each account's database has three collections. Comments mark fields that aren't obvious. `v` is the document's schema version.
@@ -288,7 +291,7 @@ Each account's database has three collections. Comments mark fields that aren't 
   _id: "m01kdq…", v: 1,
   blobId: "b01kdq…", size: NumberLong(48211),   // exact size of the raw message
   threadId: "t01kdq…",
-  threadKeys: ["9f2c…", "41ab…"],               // hashed message IDs, at most 100
+  threadKeys: ["9f2c…", "41ab…"],               // hashed message IDs, at most 100, not all from the message
   threadSubject: "lunch tomorrow?",
   deliveryKey: "c07e…",                         // recognises a repeated delivery
   receivedAt: ISODate("2026-12-30T11:47:41Z"),
@@ -411,6 +414,7 @@ IMAP, JMAP and SMTP use only this. They never see BSON, bucket keys or the datab
 type Accounts interface {
 	ByAddress(ctx context.Context, address string) (AccountID, error)
 	ByLogin(ctx context.Context, issuer, subject string) (AccountID, error)
+	Address(ctx context.Context, id AccountID) (string, error)
 	Open(ctx context.Context, id AccountID) (Account, error)
 }
 
@@ -438,6 +442,8 @@ type Account interface {
 
 	Deliver(ctx context.Context, d Delivery) (Email, error)
 	Add(ctx context.Context, a NewEmail) (Email, error) // IMAP APPEND, JMAP Email/import
+	// AddMessageID makes replies to another message ID find an email's thread.
+	AddMessageID(ctx context.Context, own, seen string) (found bool, err error)
 	Update(ctx context.Context, changes []EmailUpdate) ([]Result, error)
 	// Remove takes emails out of one mailbox. An email in no other mailbox is
 	// destroyed.
@@ -627,6 +633,9 @@ but Invar indexes every combination of the two, so it would refuse valid message
 - **A JMAP client can't send a message's last mailbox away.** It has to destroy the message instead.
 - **`ifInState`** is checked once, before the first change of a JMAP call. Another client can still change something in the meantime, but each patch
   changes only the keywords and mailboxes that it names.
+- **Sending isn't stored.** A message is sent during the JMAP or SMTP call that submits it, and there is no queue. If plume stops after Resend has
+  taken a message but before its draft was moved to `Sent`, the draft is still there. Sending it again within 24 hours only moves it,
+  because Resend recognises it.
 - **A subscription** is a property of the folder, as in JMAP, and is deleted with it.
 - **`\Recent`** is not supported. IMAP4rev2 removed it.
 

@@ -19,6 +19,8 @@ type Directory interface {
 	Find(ctx context.Context, address string) (DirectoryEntry, error)
 	// FindLogin returns the account of a login, or ErrNoAccount.
 	FindLogin(ctx context.Context, login Login) (DirectoryEntry, error)
+	// Address returns the address of an account, or ErrNoAccount.
+	Address(ctx context.Context, id AccountID) (string, error)
 	// Add saves a new account and its address. It returns ErrConflict, and saves
 	// nothing, if the address or the login belongs to another account.
 	Add(ctx context.Context, address string, entry DirectoryEntry) error

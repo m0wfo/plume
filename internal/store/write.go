@@ -297,6 +297,36 @@ func (t *txn) findThread(ctx context.Context, email EmailRecord) (ThreadID, erro
 	return slices.MinFunc(related, func(a, b EmailRecord) int { return cmp.Compare(a.Created, b.Created) }).Thread, nil
 }
 
+// AddMessageID makes replies to another message ID join the thread of the emails
+// that have a given one. Recipients see another ID if something on the way replaced
+// it. It returns false if there is no such email.
+func (a *Account) AddMessageID(ctx context.Context, own, seen string) (found bool, err error) {
+	key := hash(seen)
+	err = a.write(ctx, func(t *txn) error {
+		found = false
+		emails, err := t.tx.EmailsByThreadKey(ctx, []string{hash(own)})
+		if err != nil {
+			return err
+		}
+		for _, email := range emails {
+			if !slices.Contains(email.Envelope.MessageID, own) {
+				continue // it only refers to the ID
+			}
+			found = true
+			if slices.Contains(email.ThreadKeys, key) {
+				continue
+			}
+			// Clients can't see this, so it doesn't count as a change.
+			email.ThreadKeys = append(slices.Clone(email.ThreadKeys[:min(len(email.ThreadKeys), maxThreadKeys-1)]), key)
+			if err := t.tx.PutEmail(ctx, email); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return found, err
+}
+
 // EmailUpdate describes a change to one email.
 type EmailUpdate struct {
 	ID EmailID

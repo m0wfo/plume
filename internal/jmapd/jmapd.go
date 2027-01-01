@@ -1,5 +1,5 @@
 // Package jmapd serves the accounts of a store over JMAP: the core of RFC 8620,
-// and mail from RFC 8621. It doesn't offer to send mail.
+// and mail from RFC 8621, including sending it.
 package jmapd
 
 import (
@@ -29,6 +29,8 @@ import (
 const (
 	coreCapability = "urn:ietf:params:jmap:core"
 	mailCapability = "urn:ietf:params:jmap:mail"
+	// submissionCapability is there only if the server can send mail.
+	submissionCapability = "urn:ietf:params:jmap:submission"
 
 	sessionPath  = "/.well-known/jmap"
 	apiPath      = "/jmap/api"
@@ -66,6 +68,8 @@ type Options struct {
 	// ForwardedFor means that the last address in X-Forwarded-For is the client's,
 	// because a proxy puts it there.
 	ForwardedFor bool
+	// Sender sends mail. Without it, clients are not offered to.
+	Sender Sender
 }
 
 // Server is a JMAP server.
@@ -274,7 +278,9 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, u user) {
 
 // sessionState changes when anything in the session does, apart from the URLs.
 // None of it depends on anything but the settings and the user.
-func (s *Server) sessionState() string { return fmt.Sprintf("1-%d", s.options.MaxMessageBytes) }
+func (s *Server) sessionState() string {
+	return fmt.Sprintf("1-%d-%t", s.options.MaxMessageBytes, s.options.Sender != nil)
+}
 
 type object = map[string]any
 
@@ -287,27 +293,35 @@ func (s *Server) session(u user) object {
 		"emailQuerySortOptions":      emailSortProperties,
 		"mayCreateTopLevelMailbox":   true,
 	}
-	return object{
-		"capabilities": object{
-			coreCapability: object{
-				"maxSizeUpload":         s.options.MaxMessageBytes,
-				"maxConcurrentUpload":   maxConcurrentUploads,
-				"maxSizeRequest":        maxRequestBytes,
-				"maxConcurrentRequests": maxConcurrentRequests,
-				"maxCallsInRequest":     maxCalls,
-				"maxObjectsInGet":       maxObjects,
-				"maxObjectsInSet":       maxObjects,
-				"collationAlgorithms":   []string{},
-			},
-			mailCapability: object{},
+	capabilities := object{
+		coreCapability: object{
+			"maxSizeUpload":         s.options.MaxMessageBytes,
+			"maxConcurrentUpload":   maxConcurrentUploads,
+			"maxSizeRequest":        maxRequestBytes,
+			"maxConcurrentRequests": maxConcurrentRequests,
+			"maxCallsInRequest":     maxCalls,
+			"maxObjectsInGet":       maxObjects,
+			"maxObjectsInSet":       maxObjects,
+			"collationAlgorithms":   []string{},
 		},
+		mailCapability: object{},
+	}
+	accountCapabilities := object{mailCapability: mail}
+	primary := object{mailCapability: u.id}
+	if s.options.Sender != nil {
+		capabilities[submissionCapability] = object{}
+		accountCapabilities[submissionCapability] = object{"maxDelayedSend": 0, "submissionExtensions": object{}}
+		primary[submissionCapability] = u.id
+	}
+	return object{
+		"capabilities": capabilities,
 		"accounts": object{string(u.id): object{
 			"name":                u.name,
 			"isPersonal":          true,
 			"isReadOnly":          false,
-			"accountCapabilities": object{mailCapability: mail},
+			"accountCapabilities": accountCapabilities,
 		}},
-		"primaryAccounts": object{mailCapability: u.id},
+		"primaryAccounts": primary,
 		"username":        u.name,
 		"state":           s.sessionState(),
 	}

@@ -24,6 +24,16 @@ type call struct {
 	// created has the IDs of the objects that the request has created, by the ID
 	// that the client gave them.
 	created map[string]string
+	// implicit is another answer that the current method has to give, or nil.
+	implicit *implicitCall
+}
+
+// implicitCall is a method that another one has called, as RFC 8620 section 5.4
+// describes.
+type implicitCall struct {
+	name   string
+	result any
+	err    error
 }
 
 // methods are all methods apart from Core/echo.
@@ -48,6 +58,15 @@ var methods = map[string]struct {
 	"Email/import":         {mailCapability, method((*call).emailImport)},
 	"Email/parse":          {mailCapability, method((*call).emailParse)},
 	"SearchSnippet/get":    {mailCapability, method((*call).snippetGet)},
+
+	"Identity/get":                 {submissionCapability, method((*call).identityGet)},
+	"Identity/changes":             {submissionCapability, method((*call).identityChanges)},
+	"Identity/set":                 {submissionCapability, method((*call).identitySet)},
+	"EmailSubmission/get":          {submissionCapability, method((*call).submissionGet)},
+	"EmailSubmission/changes":      {submissionCapability, method((*call).submissionChanges)},
+	"EmailSubmission/query":        {submissionCapability, method((*call).submissionQuery)},
+	"EmailSubmission/queryChanges": {submissionCapability, method((*call).submissionQueryChanges)},
+	"EmailSubmission/set":          {submissionCapability, method((*call).submissionSet)},
 }
 
 // accountArg is an argument that every method has.
@@ -178,7 +197,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	for _, capability := range req.Using {
-		if capability != coreCapability && capability != mailCapability {
+		if capability != coreCapability && capability != mailCapability && (capability != submissionCapability || s.options.Sender == nil) {
 			writeProblem(w, requestProblem("unknownCapability", "This server doesn't have "+capability))
 			return
 		}
@@ -198,7 +217,11 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, u user) {
 		if c.ctx.Err() != nil {
 			return
 		}
+		c.implicit = nil
 		resp.Responses = append(resp.Responses, c.run(in, req.Using, resp.Responses))
+		if c.implicit != nil {
+			resp.Responses = append(resp.Responses, c.answer(c.implicit.name, in.id, c.implicit.result, c.implicit.err))
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -206,14 +229,18 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, u user) {
 // run answers one method call. Earlier has the answers to those before it.
 func (c *call) run(in invocation, using []string, earlier []invocation) invocation {
 	result, err := c.try(in, using, earlier)
-	out := invocation{name: in.name, id: in.id}
+	return c.answer(in.name, in.id, result, err)
+}
+
+func (c *call) answer(name, id string, result any, err error) invocation {
+	out := invocation{name: name, id: id}
 	if err == nil {
 		out.args, err = json.Marshal(result, json.Deterministic(true))
 	}
 	if err != nil {
 		var failure *methodError
 		if !errors.As(err, &failure) {
-			c.log.Error("a JMAP method failed", "method", in.name, "account", c.id, "err", err)
+			c.log.Error("a JMAP method failed", "method", name, "account", c.id, "err", err)
 			failure = &methodError{Type: "serverFail", Description: "Try again later"}
 		}
 		out.name = "error"
@@ -469,6 +496,11 @@ type setError struct {
 	Description string   `json:"description,omitempty"`
 	Properties  []string `json:"properties,omitempty"`
 	NotFound    []string `json:"notFound,omitempty"` // blobs
+
+	// For submissions.
+	MaxRecipients     int      `json:"maxRecipients,omitzero"`
+	InvalidRecipients []string `json:"invalidRecipients,omitempty"`
+	MaxSize           int      `json:"maxSize,omitzero"`
 }
 
 func (e *setError) Error() string { return e.Type + ": " + e.Description }

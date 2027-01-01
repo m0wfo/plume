@@ -1,5 +1,6 @@
-// Plume is a small mail server. It receives mail over SMTP and serves it over
-// IMAP and JMAP. It keeps mail in a database and an object store, or in memory.
+// Plume is a small mail server. It receives mail over SMTP, serves it over IMAP and
+// JMAP, and sends it through Resend. It keeps mail in a database and an object
+// store, or in memory.
 package main
 
 import (
@@ -14,11 +15,14 @@ import (
 	"time"
 
 	"github.com/alecthomas/kong"
+	"github.com/emersion/go-smtp"
 	"github.com/pires/go-proxyproto"
+	"github.com/resend/resend-go/v4"
 
 	"github.com/m0wfo/plume/internal/auth"
 	"github.com/m0wfo/plume/internal/imapd"
 	"github.com/m0wfo/plume/internal/jmapd"
+	"github.com/m0wfo/plume/internal/outbound"
 	"github.com/m0wfo/plume/internal/smtpd"
 	"github.com/m0wfo/plume/internal/store"
 	"github.com/m0wfo/plume/internal/store/memory"
@@ -29,20 +33,24 @@ import (
 const (
 	clientSecretVariable = "PLUME_OIDC_CLIENT_SECRET"
 	databaseURIVariable  = "PLUME_DATABASE_URI"
+	resendKeyVariable    = "PLUME_RESEND_API_KEY"
 )
 
 type config struct {
-	Config    string `required:"" type:"existingfile" env:"PLUME_CONFIG" placeholder:"FILE" help:"YAML file with the identity provider and the users."`
-	SMTPAddr  string `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
-	IMAPAddr  string `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. It must be on this machine unless --imap-proxy is set."`
-	IMAPProxy string `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
-	JMAPAddr  string `name:"jmap-addr" env:"PLUME_JMAP_ADDR" default:"127.0.0.1:8080" help:"Address to serve JMAP on. It must be on this machine unless --jmap-proxy is set."`
-	JMAPProxy string `name:"jmap-proxy" env:"PLUME_JMAP_PROXY" enum:"none,plain,proxy-protocol,x-forwarded-for" default:"none" help:"What handles TLS in front of JMAP: none, plain, proxy-protocol, or x-forwarded-for (a proxy that adds the client's address to that header)."`
-	Hostname  string `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
-	// ClientSecret and DatabaseURI are not flags, because other users on the machine
-	// can see those.
+	Config          string `required:"" type:"existingfile" env:"PLUME_CONFIG" placeholder:"FILE" help:"YAML file with the identity provider and the users."`
+	SMTPAddr        string `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
+	IMAPAddr        string `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. It must be on this machine unless --imap-proxy is set."`
+	IMAPProxy       string `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
+	JMAPAddr        string `name:"jmap-addr" env:"PLUME_JMAP_ADDR" default:"127.0.0.1:8080" help:"Address to serve JMAP on. It must be on this machine unless --jmap-proxy is set."`
+	JMAPProxy       string `name:"jmap-proxy" env:"PLUME_JMAP_PROXY" enum:"none,plain,proxy-protocol,x-forwarded-for" default:"none" help:"What handles TLS in front of JMAP: none, plain, proxy-protocol, or x-forwarded-for (a proxy that adds the client's address to that header)."`
+	SubmissionAddr  string `name:"submission-addr" env:"PLUME_SUBMISSION_ADDR" default:"127.0.0.1:1465" help:"Address where mail apps send mail over SMTP. It must be on this machine unless --submission-proxy is set."`
+	SubmissionProxy string `name:"submission-proxy" env:"PLUME_SUBMISSION_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of --submission-addr: none, plain or proxy-protocol."`
+	Hostname        string `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP servers give for themselves."`
+	// ClientSecret, DatabaseURI and ResendKey are not flags, because other users on
+	// the machine can see those.
 	ClientSecret    string `kong:"-"`
 	DatabaseURI     string `kong:"-"`
+	ResendKey       string `kong:"-"`
 	DatabasePrefix  string `env:"PLUME_DATABASE_PREFIX" default:"plume" help:"What the names of plume's databases begin with."`
 	S3Bucket        string `name:"s3-bucket" env:"PLUME_S3_BUCKET" help:"Bucket for the raw messages."`
 	S3Endpoint      string `name:"s3-endpoint" env:"PLUME_S3_ENDPOINT" placeholder:"URL" help:"URL of the object store, if it isn't AWS."`
@@ -54,10 +62,11 @@ func main() {
 	var cfg config
 	kctx := kong.Parse(&cfg,
 		kong.Name("plume"),
-		kong.Description("Receives mail over SMTP and serves it over IMAP and JMAP. Without a database and a bucket, everything is lost when it stops."),
+		kong.Description("Receives mail over SMTP, serves it over IMAP and JMAP, and sends it through Resend. Without a database and a bucket, everything is lost when it stops."),
 	)
 	cfg.ClientSecret = os.Getenv(clientSecretVariable)
 	cfg.DatabaseURI = os.Getenv(databaseURIVariable)
+	cfg.ResendKey = os.Getenv(resendKeyVariable)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -117,13 +126,31 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	smtpServer := smtpd.New(st, cfg.Hostname, cfg.MaxMessageBytes, log)
 	imapServer := imapd.New(st, checker, cfg.MaxMessageBytes, log)
 
-	jmapServer := jmapd.New(st, checker, jmapd.Options{
+	jmapOptions := jmapd.Options{
 		MaxMessageBytes: cfg.MaxMessageBytes,
 		HTTPS:           cfg.JMAPProxy != "none",
 		ForwardedFor:    cfg.JMAPProxy == "x-forwarded-for",
-	}, log)
+	}
 
-	failed := make(chan error, 3)
+	failed := make(chan error, 4)
+	var submissionServer *smtp.Server
+	if cfg.ResendKey != "" {
+		submissionListener, err := listenBehindProxy(cfg.SubmissionAddr, cfg.SubmissionProxy, "--submission-proxy")
+		if err != nil {
+			return err
+		}
+		defer submissionListener.Close()
+		sender := outbound.New(resend.NewClient(cfg.ResendKey), log)
+		defer sender.Close()
+		jmapOptions.Sender = sender
+		submissionServer = smtpd.NewSubmission(st, checker, sender, cfg.Hostname, cfg.MaxMessageBytes, log)
+		go func() { failed <- submissionServer.Serve(submissionListener) }()
+		log.Info("sending mail through Resend", "submission", submissionListener.Addr())
+	} else {
+		log.Info("nobody can send mail, because " + resendKeyVariable + " is not set")
+	}
+	jmapServer := jmapd.New(st, checker, jmapOptions, log)
+
 	go func() { failed <- smtpServer.Serve(smtpListener) }()
 	go func() { failed <- imapServer.Serve(imapListener) }()
 	go func() { failed <- jmapServer.Serve(jmapListener) }()
@@ -136,11 +163,16 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		log.Info("shutting down")
 	}
 
-	// Let messages that are being received finish, and JMAP requests.
+	// Let messages that are being received or sent finish, and JMAP requests.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if shutdownErr := smtpServer.Shutdown(shutdownCtx); errors.Is(shutdownErr, context.DeadlineExceeded) {
 		log.Warn("closed SMTP connections that were still open")
+	}
+	if submissionServer != nil {
+		if shutdownErr := submissionServer.Shutdown(shutdownCtx); errors.Is(shutdownErr, context.DeadlineExceeded) {
+			log.Warn("closed connections of mail apps that were still sending")
+		}
 	}
 	if shutdownErr := jmapServer.Shutdown(shutdownCtx); shutdownErr != nil {
 		log.Warn("closed JMAP connections that were still open")

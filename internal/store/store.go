@@ -71,6 +71,11 @@ func (s *Store) ByAddress(ctx context.Context, address string) (AccountID, error
 	return entry.ID, err
 }
 
+// Address returns the address of an account, in lower case.
+func (s *Store) Address(ctx context.Context, id AccountID) (string, error) {
+	return s.backend.Directory.Address(ctx, id)
+}
+
 // User is someone who should have an account.
 type User struct {
 	Address string

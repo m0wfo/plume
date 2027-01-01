@@ -78,6 +78,12 @@ func noAccount(err error) error {
 	return err
 }
 
+func (d *directory) Address(ctx context.Context, id store.AccountID) (string, error) {
+	var doc addressDoc
+	err := d.addresses.FindOne(ctx, bson.D{{Key: "accountId", Value: id}}).Decode(&doc)
+	return doc.Address, noAccount(err)
+}
+
 func (d *directory) Add(ctx context.Context, address string, entry store.DirectoryEntry) error {
 	doc := accountDoc{
 		ID:       entry.ID,
