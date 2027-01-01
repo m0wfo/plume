@@ -1,5 +1,5 @@
 // Plume is a small mail server. It receives mail over SMTP, serves it over IMAP and
-// JMAP, and sends it through Resend. It keeps mail in a database and an object
+// JMAP, and sends it through an SMTP relay. It keeps mail in a database and an object
 // store, or in memory.
 package main
 
@@ -17,7 +17,6 @@ import (
 	"github.com/alecthomas/kong"
 	"github.com/emersion/go-smtp"
 	"github.com/pires/go-proxyproto"
-	"github.com/resend/resend-go/v4"
 
 	"github.com/m0wfo/plume/internal/auth"
 	"github.com/m0wfo/plume/internal/imapd"
@@ -31,9 +30,10 @@ import (
 )
 
 const (
-	clientSecretVariable = "PLUME_OIDC_CLIENT_SECRET"
-	databaseURIVariable  = "PLUME_DATABASE_URI"
-	resendKeyVariable    = "PLUME_RESEND_API_KEY"
+	clientSecretVariable  = "PLUME_OIDC_CLIENT_SECRET"
+	databaseURIVariable   = "PLUME_DATABASE_URI"
+	relayUserVariable     = "PLUME_RELAY_USERNAME"
+	relayPasswordVariable = "PLUME_RELAY_PASSWORD"
 )
 
 type config struct {
@@ -43,14 +43,15 @@ type config struct {
 	IMAPProxy       string `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
 	JMAPAddr        string `name:"jmap-addr" env:"PLUME_JMAP_ADDR" default:"127.0.0.1:8080" help:"Address to serve JMAP on. It must be on this machine unless --jmap-proxy is set."`
 	JMAPProxy       string `name:"jmap-proxy" env:"PLUME_JMAP_PROXY" enum:"none,plain,proxy-protocol,x-forwarded-for" default:"none" help:"What handles TLS in front of JMAP: none, plain, proxy-protocol, or x-forwarded-for (a proxy that adds the client's address to that header)."`
+	RelayAddr       string `name:"relay-addr" env:"PLUME_RELAY_ADDR" placeholder:"HOST:PORT" help:"SMTP server to send mail through, such as email-smtp.eu-west-1.amazonaws.com:587 for Amazon SES. It must support STARTTLS."`
 	SubmissionAddr  string `name:"submission-addr" env:"PLUME_SUBMISSION_ADDR" default:"127.0.0.1:1465" help:"Address where mail apps send mail over SMTP. It must be on this machine unless --submission-proxy is set."`
 	SubmissionProxy string `name:"submission-proxy" env:"PLUME_SUBMISSION_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of --submission-addr: none, plain or proxy-protocol."`
 	Hostname        string `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP servers give for themselves."`
-	// ClientSecret, DatabaseURI and ResendKey are not flags, because other users on
-	// the machine can see those.
+	// Secrets are not flags, because other users on the machine can see those.
 	ClientSecret    string `kong:"-"`
 	DatabaseURI     string `kong:"-"`
-	ResendKey       string `kong:"-"`
+	RelayUsername   string `kong:"-"`
+	RelayPassword   string `kong:"-"`
 	DatabasePrefix  string `env:"PLUME_DATABASE_PREFIX" default:"plume" help:"What the names of plume's databases begin with."`
 	S3Bucket        string `name:"s3-bucket" env:"PLUME_S3_BUCKET" help:"Bucket for the raw messages."`
 	S3Endpoint      string `name:"s3-endpoint" env:"PLUME_S3_ENDPOINT" placeholder:"URL" help:"URL of the object store, if it isn't AWS."`
@@ -62,11 +63,12 @@ func main() {
 	var cfg config
 	kctx := kong.Parse(&cfg,
 		kong.Name("plume"),
-		kong.Description("Receives mail over SMTP, serves it over IMAP and JMAP, and sends it through Resend. Without a database and a bucket, everything is lost when it stops."),
+		kong.Description("Receives mail over SMTP, serves it over IMAP and JMAP, and sends it through an SMTP relay. Without a database and a bucket, everything is lost when it stops."),
 	)
 	cfg.ClientSecret = os.Getenv(clientSecretVariable)
 	cfg.DatabaseURI = os.Getenv(databaseURIVariable)
-	cfg.ResendKey = os.Getenv(resendKeyVariable)
+	cfg.RelayUsername = os.Getenv(relayUserVariable)
+	cfg.RelayPassword = os.Getenv(relayPasswordVariable)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -134,20 +136,23 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 
 	failed := make(chan error, 4)
 	var submissionServer *smtp.Server
-	if cfg.ResendKey != "" {
+	if cfg.RelayAddr != "" || cfg.RelayUsername != "" || cfg.RelayPassword != "" {
+		sender, err := outbound.New(outbound.Config{Addr: cfg.RelayAddr, Username: cfg.RelayUsername, Password: cfg.RelayPassword}, log)
+		if err != nil {
+			return fmt.Errorf("--relay-addr, %s and %s: %w", relayUserVariable, relayPasswordVariable, err)
+		}
+		defer sender.Close()
 		submissionListener, err := listenBehindProxy(cfg.SubmissionAddr, cfg.SubmissionProxy, "--submission-proxy")
 		if err != nil {
 			return err
 		}
 		defer submissionListener.Close()
-		sender := outbound.New(resend.NewClient(cfg.ResendKey), log)
-		defer sender.Close()
 		jmapOptions.Sender = sender
 		submissionServer = smtpd.NewSubmission(st, checker, sender, cfg.Hostname, cfg.MaxMessageBytes, log)
 		go func() { failed <- submissionServer.Serve(submissionListener) }()
-		log.Info("sending mail through Resend", "submission", submissionListener.Addr())
+		log.Info("sending mail", "relay", cfg.RelayAddr, "submission", submissionListener.Addr())
 	} else {
-		log.Info("nobody can send mail, because " + resendKeyVariable + " is not set")
+		log.Info("nobody can send mail, because --relay-addr is not set")
 	}
 	jmapServer := jmapd.New(st, checker, jmapOptions, log)
 

@@ -247,8 +247,8 @@ or `References`) and has the same subject once prefixes such as `Re:` are remove
 [JMAP suggests](https://datatracker.ietf.org/doc/html/rfc8621#section-3). If it matches two threads, they stay separate,
 because a thread ID can't change without giving the email a new ID.
 
-Resend replaces the message ID of a sent email. plume asks for the new one and adds it to the `threadKeys` of the sender's copy, so that replies
-find it. The message itself stays as it is. If plume stops before that, the first reply starts a new thread.
+Amazon SES replaces the message ID of a sent email. plume works out the new one from the answer and adds it to the `threadKeys` of the sender's copy,
+so that replies find it. The message itself stays as it is. If plume stops before that, the first reply starts a new thread.
 
 ## Documents
 
@@ -633,9 +633,9 @@ but Invar indexes every combination of the two, so it would refuse valid message
 - **A JMAP client can't send a message's last mailbox away.** It has to destroy the message instead.
 - **`ifInState`** is checked once, before the first change of a JMAP call. Another client can still change something in the meantime, but each patch
   changes only the keywords and mailboxes that it names.
-- **Sending isn't stored.** A message is sent during the JMAP or SMTP call that submits it, and there is no queue. If plume stops after Resend has
-  taken a message but before its draft was moved to `Sent`, the draft is still there. Sending it again within 24 hours only moves it,
-  because Resend recognises it.
+- **Sending isn't stored.** A message is sent during the JMAP or SMTP call that submits it, and there is no queue. While a draft
+  is being sent over JMAP, it has the keyword `$submitpending`. If plume stops in the meantime, the draft stays where it is and keeps the keyword. The
+  next try to send it is refused, because it may have been sent already, and removes the keyword. So the user decides whether to send it again.
 - **A subscription** is a property of the folder, as in JMAP, and is deleted with it.
 - **`\Recent`** is not supported. IMAP4rev2 removed it.
 

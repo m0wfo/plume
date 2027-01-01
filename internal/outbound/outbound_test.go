@@ -1,13 +1,17 @@
 package outbound_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/emersion/go-smtp"
 
 	"github.com/m0wfo/plume/internal/outbound"
 	"github.com/m0wfo/plume/internal/store"
@@ -15,9 +19,15 @@ import (
 	"github.com/m0wfo/plume/internal/testservers"
 )
 
-const alice = "alice@example.com"
+const (
+	alice = "alice@example.com"
+	raw   = "From: alice@example.com\nTo: b@x.org\n\nHi\n"
+)
 
-func start(t *testing.T, backend store.Backend) (*testservers.Resend, *store.Account, func(raw string, to ...string) error) {
+type send func(raw string, to ...string) error
+
+// start returns an account, and a function that sends from it through a relay.
+func start(t *testing.T, backend store.Backend, relay *testservers.Relay, change func(*outbound.Config)) (*store.Account, send) {
 	t.Helper()
 	st := store.New(backend, 1<<20)
 	id, err := st.AddAccount(t.Context(), alice, store.Login{})
@@ -28,95 +38,54 @@ func start(t *testing.T, backend store.Backend) (*testservers.Resend, *store.Acc
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := testservers.NewResend(t)
-	sender := outbound.New(service.Client(), slog.New(slog.DiscardHandler))
+	config := outbound.Config{Addr: relay.Addr, Username: testservers.RelayUsername, Password: testservers.RelayPassword, TLS: relay.TLS()}
+	if change != nil {
+		change(&config)
+	}
+	sender, err := outbound.New(config, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(sender.Close)
-	return service, account, func(raw string, to ...string) error {
-		return sender.Send(t.Context(), account, alice, outbound.Message{Raw: crlf(raw), Recipients: to, ID: "1"})
+	return account, func(raw string, to ...string) error {
+		return sender.Send(t.Context(), account, alice, crlf(raw), to)
 	}
 }
 
 func crlf(s string) []byte { return []byte(strings.ReplaceAll(s, "\n", "\r\n")) }
 
-// TestContent checks that recipients get what the message says, although Resend
-// puts it together again.
-func TestContent(t *testing.T) {
+func wantReason(t *testing.T, what string, err error, want outbound.Reason) {
+	t.Helper()
+	var failure *outbound.Error
+	if !errors.As(err, &failure) || failure.Reason != want || failure.Detail == "" {
+		t.Errorf("%s: %v, want reason %d", what, err, want)
+	}
+}
+
+// TestMessage checks that a message arrives as it was written, apart from what
+// nobody else should see.
+func TestMessage(t *testing.T) {
 	t.Parallel()
-	const from = "From: Alice <alice@example.com>\nTo: b@x.org\n"
-	for name, tt := range map[string]struct {
-		raw  string
-		to   []string
-		want string // fields of SentMail that matter
-	}{
-		"plain": {
-			from + "Subject: =?utf-8?q?Caf=C3=A9?=\nDate: Fri, 1 Jan 2027 10:00:00 +0000\nMessage-ID: <1@x>\nIn-Reply-To: <0@x>\n" +
-				"References: <00@x>\n <0@x>\nX-Mozilla-Status: 1\n\nHi\nthere\n",
-			[]string{"b@x.org"},
-			`Alice <alice@example.com> [b@x.org] [] [] "" "Café" "Hi\nthere\n" "" map[In-Reply-To:<0@x> References:<00@x> <0@x>]`,
-		},
-		"recipients": {
-			"From: \"A, lice\" <ALICE@example.com>\nReply-To: r@x.org\nTo: =?utf-8?q?Zo=C3=AB?= <z@x.org>, z@X.org, \"B. C\" <b@x.org>\nCc: z@x.org, c@x.org\nBcc: d@x.org\n\nHi",
-			[]string{"d@x.org", "c@x.org", "B@x.org", "z@x.org", "e@x.org", "E@x.org"},
-			`"A, lice" <ALICE@example.com> [Zoë <z@x.org> "B. C" <b@x.org>] [c@x.org] [d@x.org e@x.org] "r@x.org" "" "Hi" "" map[]`,
-		},
-		"only hidden recipients": {
-			"From: alice@example.com\nTo: undisclosed-recipients:;\nBcc: b@x.org\n\nHi",
-			[]string{"b@x.org", "c@x.org"},
-			`alice@example.com [alice@example.com] [] [b@x.org c@x.org] "" "" "Hi" "" map[]`,
-		},
-		"everything": {
-			from + "Content-Type: multipart/mixed; boundary=a\n\n" +
-				"--a\nContent-Type: multipart/alternative; boundary=b\n\n" +
-				"--b\nContent-Type: text/plain; charset=iso-8859-1\nContent-Transfer-Encoding: quoted-printable\n\nH=E9llo\n" +
-				"--b\nContent-Type: multipart/related; boundary=c\n\n" +
-				"--c\nContent-Type: text/html; charset=utf-8\n\n<p>Héllo<img src=\"cid:logo\">\n" +
-				"--c\nContent-Type: image/png\nContent-ID: <logo>\nContent-Disposition: inline\nContent-Transfer-Encoding: base64\n\nAAEC\n--c--\n" +
-				"--b--\n" +
-				"--a\nContent-Type: application/pdf; name=\"a b.pdf\"\nContent-Disposition: attachment\nContent-ID: <pdf>\nContent-Transfer-Encoding: base64\n\nJVBERg==\n" +
-				"--a\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\n\nBEGIN\n" +
-				"--a--\n",
-			[]string{"b@x.org"},
-			`Alice <alice@example.com> [b@x.org] [] [] "" "" "Héllo" "<p>Héllo<img src=\"cid:logo\">" map[]` +
-				` attachment-1.png image/png logo "\x00\x01\x02" a b.pdf application/pdf  "%PDF" attachment-3.ics text/calendar; charset=utf-8; method=REQUEST  "BEGIN"`,
-		},
-		"text around an attachment": {
-			from + "Content-Type: multipart/mixed; boundary=a\n\n--a\n\nbefore <\n--a\nContent-Type: image/gif; name=a.gif\n\nGIF\n--a\nContent-Type: text/html\n\n<b>after</b>\n--a--\n",
-			[]string{"b@x.org"},
-			`Alice <alice@example.com> [b@x.org] [] [] "" "" "" "<div style=\"white-space: pre-wrap\">before &lt;</div><b>after</b>" map[] a.gif image/gif  "GIF"`,
-		},
-		"HTML in two parts": {
-			from + "Content-Type: multipart/mixed; boundary=a\n\n--a\nContent-Type: multipart/alternative; boundary=b\n\n--b\n\none\n--b\nContent-Type: text/html\n\n<b>one</b>\n--b--\n" +
-				"--a\nContent-Type: text/html\n\n<b>two</b>\n--a--\n",
-			[]string{"b@x.org"},
-			`Alice <alice@example.com> [b@x.org] [] [] "" "" "" "<b>one</b><b>two</b>" map[]`,
-		},
-		"empty": {
-			from + "\n", []string{"b@x.org"},
-			`Alice <alice@example.com> [b@x.org] [] [] "" "" "\n" "" map[]`,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			service, _, send := start(t, memory.New())
-			if err := send(tt.raw, tt.to...); err != nil {
-				t.Fatal(err)
-			}
-			sent, _ := service.Sent()
-			m := sent[0]
-			got := fmt.Sprintf("%s %v %v %v %q %q %q %q %v", m.From, m.To, m.CC, m.BCC, m.ReplyTo, m.Subject, m.Text, m.HTML, m.Headers)
-			for _, a := range m.Attachments {
-				got += fmt.Sprintf(" %s %s %s %q", a.Filename, a.ContentType, a.ContentID, a.Content)
-			}
-			if got != tt.want {
-				t.Errorf("sent %s\nwant %s", got, tt.want)
-			}
-		})
+	relay := testservers.NewRelay(t, true)
+	_, send := start(t, memory.New(), relay, nil)
+	const signed = "Content-Type: multipart/signed;\n\tboundary=a\nSubject: =?utf-8?q?Caf=C3=A9?=\nMessage-ID: <1@example.com>\n\n" +
+		"preamble \n--a\n\n.dot\n..\n Héllo  \n\n--a\nContent-Type: application/pgp-signature\n\nx\n--a--\n"
+	err := send("Return-Path: <x@x.org>\nFrom: Alice <ALICE@example.com>\nTo: b@x.org\nbcc: hidden@x.org,\n other@x.org\nSender: boss@example.com\n"+
+		"X-SES-CONFIGURATION-SET: x\nX-Mozilla-Status: 1\n"+signed, "b@x.org", "hidden@x.org", "B@x.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, _ := relay.Sent()
+	want := testservers.RelayedMail{From: alice, To: []string{"b@x.org", "hidden@x.org"}, Data: string(crlf("From: Alice <ALICE@example.com>\nTo: b@x.org\n" + signed))}
+	if len(sent) != 1 || !reflect.DeepEqual(sent[0], want) {
+		t.Errorf("sent %+q\nwant %+q", sent, want)
 	}
 }
 
 func TestRefusals(t *testing.T) {
 	t.Parallel()
-	service, _, send := start(t, memory.New())
+	relay := testservers.NewRelay(t, true)
+	_, send := start(t, memory.New(), relay, nil)
 	many := make([]string, outbound.MaxRecipients+1)
 	for i := range many {
 		many[i] = fmt.Sprint(i, "@x.org")
@@ -134,114 +103,157 @@ func TestRefusals(t *testing.T) {
 		"nobody":            {"Subject: Hi\n\nHi", one, outbound.ForbiddenFrom},
 		"no recipients":     {from + "\nHi", nil, outbound.NoRecipients},
 		"too many":          {from + "\nHi", many, outbound.TooManyRecipients},
-		"no address":        {from + "\nHi", []string{"b@x.org", "b@x.org>, <c@x.org"}, outbound.InvalidRecipients},
-		"left out":          {from + "To: b@x.org\nCc: c@x.org\n\nHi", one, outbound.HiddenRecipients},
-		"signed":            {from + "Content-Type: multipart/signed; boundary=a\n\n--a\n\nHi\n--a\nContent-Type: application/pgp-signature\n\nx\n--a--\n", one, outbound.Unsendable},
-		"damaged":           {from + "Content-Type: application/pdf\nContent-Transfer-Encoding: base64\n\n!!!\n", one, outbound.Unsendable},
-		"too large":         {from + "Content-Type: application/pdf\n\n" + strings.Repeat("x", 31_000_000), one, outbound.TooLarge},
+		"no address":        {from + "\nHi", []string{"b@x.org", "b@x.org>\r\nRCPT TO:<c@x.org"}, outbound.InvalidRecipients},
+		"not ASCII":         {from + "\nHi", []string{"zoë@x.org"}, outbound.InvalidRecipients},
+		"refused recipient": {from + "\nHi", []string{"b@x.org", "unknown@example.org"}, outbound.InvalidRecipients},
+		"too large":         {from + "\n" + strings.Repeat("x", outbound.MaxMessageBytes), one, outbound.TooLarge},
 	} {
-		var refusal *outbound.Refusal
-		if err := send(tt.raw, tt.to...); !errors.As(err, &refusal) || refusal.Reason != tt.reason || refusal.Detail == "" {
-			t.Errorf("%s: %v", name, err)
-		}
+		wantReason(t, name, send(tt.raw, tt.to...), tt.reason)
 	}
-	if sent, attempts := service.Sent(); len(sent) != 0 || attempts != 0 {
-		t.Errorf("Resend heard of %d messages in %d attempts", len(sent), attempts)
+	if sent, attempts := relay.Sent(); len(sent) != 0 || attempts != 0 {
+		t.Errorf("the relay got %d messages in %d attempts", len(sent), attempts)
 	}
 }
 
-func TestFailures(t *testing.T) {
+// TestAnswers checks what plume does with the answers that SES documents.
+func TestAnswers(t *testing.T) {
 	t.Parallel()
-	const raw = "From: alice@example.com\nTo: b@x.org\n\nHi"
-	for name, tt := range map[string]struct {
-		status   int
-		kind     string
+	for _, tt := range []struct {
+		code     int
+		message  string
 		attempts int // until plume gives up
 		reason   outbound.Reason
 	}{
-		"domain not verified": {403, "validation_error", 1, outbound.NotAllowed},
-		"wrong key":           {401, "validation_error", 1, outbound.NotAllowed},
-		"quota":               {429, "daily_quota_exceeded", 1, outbound.NotAllowed},
-		"content":             {422, "invalid_attachment", 1, outbound.Unsendable},
-		"too fast":            {429, "rate_limit_exceeded", 4, -1},
-		"down":                {503, "service_unavailable", 4, -1},
-		"still going on":      {409, "concurrent_idempotent_requests", 4, -1},
+		{554, "Message rejected: Email address is not verified.", 1, outbound.Rejected},
+		{552, "Message is too long.", 1, outbound.TooLarge},
+		{454, "Throttling failure: Maximum sending rate exceeded", 4, outbound.Unavailable},
+		{451, "Temporary service failure", 4, outbound.Unavailable},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tt.message, func(t *testing.T) {
 			t.Parallel()
-			service, _, send := start(t, memory.New())
-			service.Refuse(tt.status, tt.kind, "because")
+			relay := testservers.NewRelay(t, true)
+			_, send := start(t, memory.New(), relay, nil)
+			relay.Refuse(&smtp.SMTPError{Code: tt.code, EnhancedCode: smtp.NoEnhancedCode, Message: tt.message})
 			err := send(raw, "b@x.org")
-			var refusal *outbound.Refusal
-			if tt.reason < 0 && !errors.Is(err, outbound.ErrUnavailable) ||
-				tt.reason >= 0 && (!errors.As(err, &refusal) || refusal.Reason != tt.reason || !strings.Contains(refusal.Detail, "because")) {
-				t.Errorf("error = %v", err)
+			wantReason(t, tt.message, err, tt.reason)
+			if tt.reason != outbound.TooLarge && !strings.Contains(err.Error(), tt.message) {
+				t.Errorf("the user is told only %v", err)
 			}
-			if _, attempts := service.Sent(); attempts != tt.attempts {
+			if _, attempts := relay.Sent(); attempts != tt.attempts {
 				t.Errorf("%d attempts, want %d", attempts, tt.attempts)
 			}
 		})
 	}
 }
 
-// TestLostAnswer checks that nobody gets a message twice because plume didn't hear
-// that it was sent.
+// TestLostAnswer checks that plume doesn't send a message again by itself if it may
+// have been sent, because SES would send it twice.
 func TestLostAnswer(t *testing.T) {
 	t.Parallel()
-	service, _, send := start(t, memory.New())
-	const raw = "From: alice@example.com\nTo: b@x.org\n\nHi"
-	// Resend sends the message, but the connection breaks.
-	service.LoseAnswers(1)
-	if err := send(raw, "b@x.org"); err != nil {
-		t.Fatal(err)
-	}
-	if sent, attempts := service.Sent(); len(sent) != 1 || attempts != 2 {
+	relay := testservers.NewRelay(t, true)
+	_, send := start(t, memory.New(), relay, nil)
+	relay.LoseAnswers(1)
+	wantReason(t, "lost answer", send(raw, "b@x.org"), outbound.Uncertain)
+	if sent, attempts := relay.Sent(); len(sent) != 1 || attempts != 1 {
 		t.Errorf("sent %d messages in %d attempts", len(sent), attempts)
 	}
-	// Later, the user tries again.
-	if err := send(raw, "b@x.org"); err != nil {
-		t.Fatal(err)
+}
+
+// TestSecrets checks that the password goes only to the right server, and encrypted.
+func TestSecrets(t *testing.T) {
+	t.Parallel()
+	relay, plain := testservers.NewRelay(t, true), testservers.NewRelay(t, false)
+	for name, tt := range map[string]struct {
+		relay  *testservers.Relay
+		change func(*outbound.Config)
+		reason outbound.Reason
+	}{
+		"no STARTTLS":         {plain, nil, outbound.Unavailable},
+		"unknown certificate": {relay, func(c *outbound.Config) { c.TLS = nil }, outbound.Unavailable},
+		"other server": {relay, func(c *outbound.Config) {
+			c.Addr, c.Dial = "smtp.example.com:587", dialer(relay)
+		}, outbound.Unavailable},
+		"wrong password": {relay, func(c *outbound.Config) { c.Password = "wrong" }, outbound.Rejected},
+	} {
+		_, send := start(t, memory.New(), tt.relay, tt.change)
+		wantReason(t, name, send(raw, "b@x.org"), tt.reason)
+		if sent, _ := tt.relay.Sent(); len(sent) != 0 {
+			t.Errorf("%s: the message was sent", name)
+		}
 	}
-	if sent, _ := service.Sent(); len(sent) != 1 {
-		t.Errorf("sent %d messages", len(sent))
+	for _, addr := range []string{"localhost", "localhost:465", ":587"} {
+		if _, err := outbound.New(outbound.Config{Addr: addr, Username: "a", Password: "b"}, slog.Default()); err == nil {
+			t.Errorf("%s was accepted", addr)
+		}
 	}
-	if err := send(raw+"!", "b@x.org"); err != nil {
-		t.Fatal(err)
-	}
-	if sent, _ := service.Sent(); len(sent) != 2 {
-		t.Errorf("a changed message wasn't sent")
+}
+
+// dialer connects to the relay, whatever the address.
+func dialer(relay *testservers.Relay) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, relay.Addr)
 	}
 }
 
 // TestReply checks that a reply joins the conversation, although it refers to a
-// message ID that Resend made up.
+// message ID that SES made up.
 func TestReply(t *testing.T) { testservers.Each(t, testReply) }
 
 func testReply(t *testing.T, backend store.Backend) {
-	_, account, send := start(t, backend)
+	relay := testservers.NewRelay(t, true)
+	account, send := start(t, backend, relay, func(c *outbound.Config) {
+		c.Addr, c.Dial = testservers.RelayHost+":587", dialer(relay)
+	})
 	mailboxes, _, err := account.Mailboxes(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	const raw = "From: alice@example.com\nTo: b@x.org\nSubject: Lunch\nMessage-ID: <own@example.com>\n\nHi"
-	sent, err := account.Add(t.Context(), store.NewEmail{Mailboxes: []store.MailboxID{mailboxes[0].ID}, Message: crlf(raw)})
-	if err != nil {
-		t.Fatal(err)
+	message := func(id string) string {
+		return "From: alice@example.com\nTo: b@x.org\nSubject: Lunch\nMessage-ID: <" + id + "@example.com>\n\nHi"
 	}
-	if err := send(raw, "b@x.org"); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; ; i++ {
-		reply, err := account.Deliver(t.Context(), store.Delivery{Message: crlf(fmt.Sprintf(
-			"Message-ID: <%d@x.org>\nIn-Reply-To: <%s>\nSubject: Re: Lunch\n\nYes", i, testservers.MessageID("sent-0")))})
+	save := func(id string) store.Email {
+		t.Helper()
+		email, err := account.Add(t.Context(), store.NewEmail{Mailboxes: []store.MailboxID{mailboxes[0].ID}, Message: crlf(message(id))})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if reply.Thread == sent.Thread {
-			break
+		return email
+	}
+	reply := func(to int, attempt int) store.Email {
+		t.Helper()
+		email, err := account.Deliver(t.Context(), store.Delivery{Message: crlf(fmt.Sprintf(
+			"Message-ID: <%d.%d@x.org>\nIn-Reply-To: <0102-%d-000000@eu-west-1.amazonses.com>\nSubject: Re: Lunch\n\nYes", to, attempt, to))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return email
+	}
+
+	// Webmail saves a draft first.
+	draft := save("draft")
+	if err := send(message("draft"), "b@x.org"); err != nil {
+		t.Fatal(err)
+	}
+	if reply(0, 0).Thread != draft.Thread {
+		t.Error("the reply is in another thread")
+	}
+	after, _, err := account.Emails(t.Context(), []store.EmailID{draft.ID})
+	if err != nil || after[0].Changed != draft.Changed {
+		t.Errorf("the sent email changed: %+v, %v", after, err)
+	}
+
+	// A mail app saves its copy afterwards.
+	if err := send(message("app"), "b@x.org"); err != nil {
+		t.Fatal(err)
+	}
+	copied := save("app")
+	for i := 0; ; i++ {
+		email := reply(1, i)
+		if email.Thread == copied.Thread {
+			return
 		}
 		// The next try must not join this one.
-		if _, err := account.Destroy(t.Context(), []store.EmailID{reply.ID}); err != nil {
+		if _, err := account.Destroy(t.Context(), []store.EmailID{email.ID}); err != nil {
 			t.Fatal(err)
 		}
 		if i == 100 {
@@ -249,8 +261,19 @@ func testReply(t *testing.T, backend store.Backend) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	after, _, err := account.Emails(t.Context(), []store.EmailID{sent.ID})
-	if err != nil || !reflect.DeepEqual(after[0].Placements, sent.Placements) || after[0].Changed != sent.Changed {
-		t.Errorf("the sent email changed: %+v, %v", after, err)
+}
+
+func TestSentMessageID(t *testing.T) {
+	for _, tt := range []struct{ host, answer, want string }{
+		{"email-smtp.eu-south-1.amazonaws.com", "Ok 0102-a-000000", "0102-a-000000@eu-south-1.amazonses.com"},
+		{"email-smtp.us-east-1.amazonaws.com", "Ok 0100-a-000000", "0100-a-000000@email.amazonses.com"},
+		{"email-smtp.eu-west-1.api.aws", "Ok 0102-a-000000", "0102-a-000000@eu-west-1.amazonses.com"},
+		{"email-smtp-fips.us-west-2.amazonaws.com", "Ok 0101-a-000000", "0101-a-000000@us-west-2.amazonses.com"},
+		{"email-smtp.eu-south-1.amazonaws.com", "queued as <x>", ""},
+		{"smtp.example.com", "Ok 0102-a-000000", ""},
+	} {
+		if got := outbound.SentMessageID(tt.host, tt.answer); got != tt.want {
+			t.Errorf("%s, %s: %q, want %q", tt.host, tt.answer, got, tt.want)
+		}
 	}
 }

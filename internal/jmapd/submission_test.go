@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json/v2"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/emersion/go-smtp"
 
 	"github.com/m0wfo/plume/internal/jmapd"
 	"github.com/m0wfo/plume/internal/outbound"
@@ -30,12 +33,23 @@ func (s *server) submit(method string, args object) []any {
 	return s.json(s.do("POST", "/jmap/api", bytes.NewReader(body), "Content-Type", "application/json"), 200)["methodResponses"].([]any)
 }
 
+func startSender(t *testing.T) (*testservers.Relay, *outbound.Sender) {
+	t.Helper()
+	relay := testservers.NewRelay(t, true)
+	sender, err := outbound.New(outbound.Config{
+		Addr: relay.Addr, Username: testservers.RelayUsername, Password: testservers.RelayPassword, TLS: relay.TLS(),
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sender.Close)
+	return relay, sender
+}
+
 func TestSubmission(t *testing.T) { testservers.Each(t, testSubmission) }
 
 func testSubmission(t *testing.T, backend store.Backend) {
-	service := testservers.NewResend(t)
-	sender := outbound.New(service.Client(), slog.New(slog.DiscardHandler))
-	t.Cleanup(sender.Close)
+	relay, sender := startSender(t)
 	s := start(t, backend, jmapd.Options{Sender: sender})
 	session := s.json(s.do("GET", "/.well-known/jmap", nil), 200)
 	want(t, "capability", at(session, "accounts", s.id, "accountCapabilities", submissionCapability), object{"maxDelayedSend": 0, "submissionExtensions": object{}})
@@ -76,8 +90,9 @@ func testSubmission(t *testing.T, backend store.Backend) {
 	want(t, "implicit call", []any{at(answers, 1, 0), at(answers, 1, 1, "updated"), at(answers, 1, 2)}, []any{"Email/set", object{id: nil}, "0"})
 	email := s.get(id, object{"properties": []string{"mailboxIds", "keywords"}})
 	want(t, "email", email, object{"id": id, "mailboxIds": object{s.folders["sent"]: true}, "keywords": object{}})
-	sent, _ := service.Sent()
-	if len(sent) != 1 || sent[0].From != "Alice <"+alice+">" || sent[0].BCC[0] != "hidden@example.org" || sent[0].Text != "Hi" {
+	sent, _ := relay.Sent()
+	if len(sent) != 1 || sent[0].From != alice || !slices.Equal(sent[0].To, []string{"carol@example.org", "hidden@example.org"}) ||
+		strings.Contains(sent[0].Data, "hidden") || !strings.HasSuffix(sent[0].Data, "\r\n\r\nHi\r\n") {
 		t.Errorf("sent %+v", sent)
 	}
 	// Submissions are not kept.
@@ -101,13 +116,13 @@ func testSubmission(t *testing.T, backend store.Backend) {
 			{"identityId": "x", "emailId": id},
 			{"identityId": identity, "emailId": "x"},
 			{"identityId": identity, "emailId": id, "sendAt": "2030-01-01T00:00:00Z"},
-			{"identityId": identity, "emailId": id, "envelope": object{"mailFrom": object{"email": alice}, "rcptTo": to("dave@example.org")}},
 			{"identityId": identity, "emailId": id, "envelope": object{"mailFrom": object{"email": alice, "parameters": object{"HOLDFOR": "60"}}, "rcptTo": to("carol@example.org")}},
 		},
 		"forbiddenFrom":     {{"identityId": identity, "emailId": other}},
 		"forbiddenMailFrom": {{"identityId": identity, "emailId": id, "envelope": object{"mailFrom": object{"email": "bob@example.com"}, "rcptTo": to("carol@example.org")}}},
 		"noRecipients":      {{"identityId": identity, "emailId": id, "envelope": object{"mailFrom": object{"email": alice}, "rcptTo": to()}}},
-		"invalidRecipients": {{"identityId": identity, "emailId": id, "envelope": object{"mailFrom": object{"email": alice}, "rcptTo": to("carol")}}},
+		"invalidRecipients": {{"identityId": identity, "emailId": id, "envelope": object{"mailFrom": object{"email": alice}, "rcptTo": to("carol")}},
+			{"identityId": identity, "emailId": id, "envelope": object{"mailFrom": object{"email": alice}, "rcptTo": to("unknown@example.org")}}},
 	} {
 		for _, submission := range submissions {
 			answers := send(submission)
@@ -116,19 +131,54 @@ func testSubmission(t *testing.T, backend store.Backend) {
 			}
 		}
 	}
-	service.Refuse(403, "validation_error", "The example.com domain is not verified")
+	relay.Refuse(&smtp.SMTPError{Code: 554, EnhancedCode: smtp.NoEnhancedCode, Message: "Message rejected: Email address is not verified."})
 	answers = send(object{"identityId": identity, "emailId": id})
 	if at(answers, 0, 1, "notCreated", "s", "type") != "forbiddenToSend" ||
 		!strings.Contains(at(answers, 0, 1, "notCreated", "s", "description").(string), "not verified") {
 		t.Errorf("answers = %v", answers)
 	}
-	want(t, "draft", at(s.get(id, nil), "mailboxIds"), object{s.folders["drafts"]: true})
-	service.Fail(nil)
+	relay.Refuse(nil)
+	wantDraft := func() {
+		t.Helper()
+		email := s.get(id, object{"properties": []string{"mailboxIds", "keywords"}})
+		want(t, "draft", email, object{"id": id, "mailboxIds": object{s.folders["drafts"]: true}, "keywords": object{"$draft": true}})
+	}
+	wantDraft()
+
+	// If sending was interrupted, the user has to decide.
+	s.call("Email/set", object{"update": object{id: object{"keywords/$submitpending": true}}})
+	answers = send(object{"identityId": identity, "emailId": id})
+	if len(answers) != 1 || at(answers, 0, 1, "notCreated", "s", "type") != "forbiddenToSend" {
+		t.Errorf("answers = %v", answers)
+	}
+	wantDraft()
+	relay.LoseAnswers(1)
+	if answers = send(object{"identityId": identity, "emailId": id}); at(answers, 0, 1, "notCreated", "s", "type") != "serverFail" {
+		t.Errorf("answers = %v", answers)
+	}
+	wantDraft()
+
+	// Two clients send the same draft at once, and it goes out once.
+	accepted := relay.HoldAnswers()
+	first := make(chan []any)
+	go func() {
+		first <- s.submit("EmailSubmission/set", object{"create": object{"s": object{"identityId": identity, "emailId": id}}})
+	}()
+	<-accepted
+	want(t, "mark", at(s.get(id, nil), "keywords", "$submitpending"), true)
+	if answers = send(object{"identityId": identity, "emailId": id}); at(answers, 0, 1, "notCreated", "s", "type") != "forbiddenToSend" {
+		t.Errorf("answers = %v", answers)
+	}
+	relay.Refuse(nil)
+	if answers := <-first; at(answers, 0, 1, "created", "s") == nil {
+		t.Errorf("answers = %v", answers)
+	}
+	wantDraft()
 
 	// It can also be destroyed once it is sent.
 	answers = s.submit("EmailSubmission/set", object{"create": object{"s": object{"identityId": identity, "emailId": id}}, "onSuccessDestroyEmail": []string{"#s", "#x"}})
 	want(t, "destroyed", at(answers, 1, 1, "destroyed"), []string{id})
-	if sent, _ := service.Sent(); len(sent) != 2 {
+	if sent, _ := relay.Sent(); len(sent) != 4 {
 		t.Errorf("sent %d messages", len(sent))
 	}
 }

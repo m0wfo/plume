@@ -54,7 +54,7 @@ func Parse(raw []byte) *Part {
 type parser struct{ parts int }
 
 func (p *parser) parse(raw []byte, defaultType string, depth int) *Part {
-	header, body := splitHeader(raw)
+	header, body := SplitHeader(raw)
 	part := &Part{Header: header, Type: defaultType, body: body}
 	var params map[string]string
 	if value, ok := header.Last("Content-Type"); ok {
@@ -335,8 +335,8 @@ func (p *Part) plainText(alternatives bool) string {
 	return text
 }
 
-// splitHeader returns the header fields, and what follows the empty line.
-func splitHeader(raw []byte) (Header, []byte) {
+// SplitHeader returns the header fields, and what follows the empty line.
+func SplitHeader(raw []byte) (Header, []byte) {
 	var header Header
 	for len(raw) > 0 {
 		for _, empty := range []string{"\n", "\r\n"} {

@@ -29,8 +29,13 @@ const submitTimeout = 55 * time.Second
 
 // Sender sends messages, as outbound.Sender does.
 type Sender interface {
-	Send(ctx context.Context, account *store.Account, address string, m outbound.Message) error
+	Send(ctx context.Context, account *store.Account, address string, raw []byte, recipients []string) error
 }
+
+// submitPending marks an email while it is being sent, as RFC 5550 section 5.10
+// describes. If plume stops in the middle, it is still there, and says that the
+// email may have been sent.
+const submitPending store.Keyword = "$submitpending"
 
 // noState is the state of submissions.
 const noState = "0"
@@ -294,11 +299,45 @@ func (c *call) submit(raw jsontext.Value) (created object, emailID string, err e
 			return nil, "", invalidProperty("envelope", "parameters are not supported")
 		}
 	}
-	err = c.options.Sender.Send(c.ctx, c.account, address, outbound.Message{Raw: data, Recipients: recipients, ID: string(email.ID)})
-	if err != nil {
-		return nil, "", submitError(err)
+	if err := c.sendMarked(email, address, data, recipients); err != nil {
+		return nil, "", err
 	}
 	return created, string(email.ID), nil
+}
+
+// sendMarked sends an email that is marked with submitPending in the meantime.
+func (c *call) sendMarked(email store.Email, address string, data []byte, recipients []string) error {
+	// The time to send may be over when the mark has to go.
+	unmark := func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), time.Minute)
+		defer cancel()
+		results, err := c.account.Update(ctx, []store.EmailUpdate{{ID: email.ID, RemoveKeywords: []store.Keyword{submitPending}}})
+		if err == nil {
+			err = results[0].Err
+		}
+		if err != nil && !errors.Is(err, store.ErrNoEmail) {
+			c.log.Error("can't unmark an email that was being sent", "account", c.id, "email", email.ID, "err", err)
+		}
+	}
+	if slices.Contains(email.Keywords, submitPending) {
+		// Only the user can decide whether once too often is better than never.
+		unmark()
+		return &setError{Type: "forbiddenToSend", Description: "This message may have been sent already, because sending it was interrupted. To send it anyway, try again"}
+	}
+	// If someone else is sending it at the same time, only one of them gets through.
+	results, err := c.account.Update(c.ctx, []store.EmailUpdate{{
+		ID: email.ID, IfUnchangedSince: email.Changed, HideDeleted: true, AddKeywords: []store.Keyword{submitPending},
+	}})
+	if err == nil {
+		err = results[0].Err
+	}
+	if errors.Is(err, store.ErrChanged) {
+		return &setError{Type: "serverFail", Description: "The message has just been changed. Try again"}
+	} else if err != nil {
+		return err
+	}
+	defer unmark()
+	return submitError(c.options.Sender.Send(c.ctx, c.account, address, data, recipients))
 }
 
 // defaultEnvelope sends a message to everyone that its header names.
@@ -319,14 +358,12 @@ func defaultEnvelope(data []byte, address string) *envelope {
 
 // submitError turns an error of a Sender into one about a submission.
 func submitError(err error) error {
-	var refusal *outbound.Refusal
-	if errors.Is(err, outbound.ErrUnavailable) {
-		return &setError{Type: "serverFail", Description: "Can't confirm that the message was sent. Try again: it isn't sent twice"}
-	} else if !errors.As(err, &refusal) {
+	var failure *outbound.Error
+	if !errors.As(err, &failure) {
 		return err
 	}
-	e := &setError{Description: refusal.Detail}
-	switch refusal.Reason {
+	e := &setError{Description: failure.Detail}
+	switch failure.Reason {
 	case outbound.ForbiddenFrom:
 		e.Type = "forbiddenFrom"
 	case outbound.NoRecipients:
@@ -334,15 +371,13 @@ func submitError(err error) error {
 	case outbound.TooManyRecipients:
 		e.Type, e.MaxRecipients = "tooManyRecipients", outbound.MaxRecipients
 	case outbound.InvalidRecipients:
-		e.Type, e.InvalidRecipients = "invalidRecipients", refusal.Addresses
-	case outbound.HiddenRecipients:
-		e.Type, e.Properties = "invalidProperties", []string{"envelope"}
+		e.Type, e.InvalidRecipients = "invalidRecipients", failure.Addresses
 	case outbound.TooLarge:
 		e.Type, e.MaxSize = "tooLarge", outbound.MaxMessageBytes
-	case outbound.NotAllowed:
+	case outbound.Rejected:
 		e.Type = "forbiddenToSend"
 	default:
-		e.Type = "invalidEmail"
+		e.Type = "serverFail"
 	}
 	return e
 }

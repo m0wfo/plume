@@ -64,7 +64,7 @@ type plume struct {
 
 var startedLine = regexp.MustCompile(`msg="plume started" smtp=(\S+) imap=(\S+) jmap=(\S+)`)
 
-var sendingLine = regexp.MustCompile(`msg="sending mail through Resend" submission=(\S+)`)
+var sendingLine = regexp.MustCompile(`msg="sending mail" relay=\S+ submission=(\S+)`)
 
 // provider returns the URL of an identity provider that knows one app password.
 // All tests share it, because an account belongs to a user of one provider.
@@ -541,13 +541,18 @@ func testJMAPClient(t *testing.T, crash bool, storage ...string) {
 }
 
 // TestSend sends mail from a JMAP client and from a mail app. plume is killed after
-// Resend has taken a message, but before plume hears of it. The user finds the draft
-// where it was and sends it again, and the recipient must not get it twice.
+// the relay has taken a message, but before plume hears of it. The draft is still
+// there, and plume must not send it twice without telling the user.
 func TestSend(t *testing.T) {
 	t.Parallel()
 	settings := onServers(t, testservers.DatabaseURI(t))
-	service := testservers.NewResend(t)
-	settings = append(settings, resendKeyVariable+"=re_test", "RESEND_BASE_URL="+service.URL)
+	relay := testservers.NewRelay(t, true)
+	certificate := filepath.Join(t.TempDir(), "relay.pem")
+	if err := os.WriteFile(certificate, relay.Certificate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	settings = append(settings, "PLUME_RELAY_ADDR="+relay.Addr, "SSL_CERT_FILE="+certificate,
+		relayUserVariable+"="+testservers.RelayUsername, relayPasswordVariable+"="+testservers.RelayPassword)
 	p := startPlume(t, settings...)
 	c := p.jmap(t)
 	me := c.Session.PrimaryAccounts[emailsubmission.URI]
@@ -588,7 +593,7 @@ func TestSend(t *testing.T) {
 		return r, nil
 	}
 
-	accepted := service.HoldAnswers()
+	accepted := relay.HoldAnswers()
 	failed := make(chan error, 1)
 	go func() {
 		_, err := submit(c)
@@ -605,16 +610,23 @@ func TestSend(t *testing.T) {
 	if err := <-failed; err == nil {
 		t.Error("the client was told that the message was sent")
 	}
-	service.Fail(nil)
+	relay.Refuse(nil)
 
 	p = startPlume(t, settings...)
 	if _, msgs := p.read(t, "Drafts"); len(msgs) != 1 {
 		t.Fatalf("the drafts are %+v", msgs)
 	}
-	if r, err := submit(p.jmap(t)); err != nil || r.Created["s"] == nil {
+	c = p.jmap(t)
+	if r, err := submit(c); err != nil || r.NotCreated["s"] == nil || r.NotCreated["s"].Type != "forbiddenToSend" {
+		t.Errorf("the user isn't told that it may have been sent: %+v, %v", r, err)
+	}
+	if sent, _ := relay.Sent(); len(sent) != 1 {
+		t.Errorf("sent %+v", sent)
+	}
+	if r, err := submit(c); err != nil || r.Created["s"] == nil {
 		t.Fatalf("submission = %+v, %v", r, err)
 	}
-	if sent, _ := service.Sent(); len(sent) != 1 || sent[0].Subject != "Lunch" || sent[0].From != "Alice <"+testUser+">" {
+	if sent, _ := relay.Sent(); len(sent) != 2 || sent[0].Data != sent[1].Data || !strings.Contains(sent[0].Data, "Subject: Lunch\r\n") {
 		t.Errorf("sent %+v", sent)
 	}
 	_, drafts := p.read(t, "Drafts")
@@ -634,7 +646,7 @@ func TestSend(t *testing.T) {
 	if err := app.SendMail(testUser, []string{"carol@example.org"}, strings.NewReader("From: "+testUser+"\r\nTo: carol@example.org\r\nSubject: App\r\n\r\nHi\r\n")); err != nil {
 		t.Fatal(err)
 	}
-	if sent, _ := service.Sent(); len(sent) != 2 || sent[1].Subject != "App" {
+	if sent, _ := relay.Sent(); len(sent) != 3 || !strings.Contains(sent[2].Data, "Subject: App\r\n") {
 		t.Errorf("sent %+v", sent)
 	}
 }

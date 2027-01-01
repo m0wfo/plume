@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -44,8 +45,13 @@ func testSubmission(t *testing.T, backend store.Backend) {
 	if _, err := st.AddAccount(t.Context(), alice, store.Login{}); err != nil {
 		t.Fatal(err)
 	}
-	service := testservers.NewResend(t)
-	sender := outbound.New(service.Client(), log)
+	relay := testservers.NewRelay(t, true)
+	sender, err := outbound.New(outbound.Config{
+		Addr: relay.Addr, Username: testservers.RelayUsername, Password: testservers.RelayPassword, TLS: relay.TLS(),
+	}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(sender.Close)
 	password := "secret"
 	check := func(got string) error {
@@ -95,33 +101,25 @@ func testSubmission(t *testing.T, backend store.Backend) {
 		return c.SendMail(alice, to, strings.NewReader(strings.ReplaceAll(raw, "\n", "\r\n")))
 	}
 	const raw = "From: alice@example.com\nTo: b@x.org\nMessage-ID: <1@example.com>\nSubject: Hi\n\nHello\n"
-	for range 2 { // the app didn't get the first answer
-		if err := send(raw, "b@x.org", "c@x.org"); err != nil {
-			t.Fatal(err)
-		}
+	if err := send(raw, "b@x.org", "c@x.org"); err != nil {
+		t.Fatal(err)
 	}
-	sent, _ := service.Sent()
-	if len(sent) != 1 || sent[0].To[0] != "b@x.org" || sent[0].BCC[0] != "c@x.org" || sent[0].Text != "Hello\n" {
+	sent, _ := relay.Sent()
+	want := testservers.RelayedMail{From: alice, To: []string{"b@x.org", "c@x.org"}, Data: strings.ReplaceAll(raw, "\n", "\r\n")}
+	if len(sent) != 1 || !reflect.DeepEqual(sent[0], want) {
 		t.Errorf("sent %+v", sent)
-	}
-	// Scripts send the same message several times on purpose, and leave out the ID.
-	for range 2 {
-		if err := send("From: alice@example.com\n\nbackup done\n", "b@x.org"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if sent, _ := service.Sent(); len(sent) != 3 {
-		t.Errorf("sent %d messages, want 3", len(sent))
 	}
 
 	wantCode("from someone else", send("From: bob@example.com\nTo: b@x.org\n\nHi\n", "b@x.org"), 554)
 	wantCode("no address", send(raw, "b..c@x.org"), 553)
 	c.Reset()
-	service.Refuse(422, "validation_error", "Bad\r\n250 é")
+	relay.Refuse(&smtp.SMTPError{Code: 554, EnhancedCode: smtp.NoEnhancedCode, Message: "Bad\n\u00e9"})
 	wantCode("refused", send(raw, "b@x.org"), 554)
-	service.Refuse(503, "service_unavailable", "down")
-	wantCode("Resend is down", send(raw, "b@x.org"), 451)
-	service.Fail(nil)
+	relay.Refuse(&smtp.SMTPError{Code: 451, EnhancedCode: smtp.NoEnhancedCode, Message: "Temporary service failure"})
+	wantCode("the relay is down", send(raw, "b@x.org"), 451)
+	relay.Refuse(nil)
+	relay.LoseAnswers(1)
+	wantCode("lost answer", send(raw, "b@x.org"), 554) // or the app might send it twice
 
 	// A deleted app password stops working on open connections too.
 	password = "new"

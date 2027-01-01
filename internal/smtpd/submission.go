@@ -2,7 +2,6 @@ package smtpd
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"io"
 	"log/slog"
@@ -15,7 +14,6 @@ import (
 	"github.com/emersion/go-smtp"
 
 	"github.com/m0wfo/plume/internal/auth"
-	"github.com/m0wfo/plume/internal/message"
 	"github.com/m0wfo/plume/internal/outbound"
 	"github.com/m0wfo/plume/internal/store"
 )
@@ -28,7 +26,7 @@ type Authenticator interface {
 
 // Sender sends messages, as outbound.Sender does.
 type Sender interface {
-	Send(ctx context.Context, account *store.Account, address string, m outbound.Message) error
+	Send(ctx context.Context, account *store.Account, address string, raw []byte, recipients []string) error
 }
 
 // NewSubmission creates an SMTP server through which the users' mail apps send mail.
@@ -108,8 +106,8 @@ func (s *submission) Auth(mechanism string) (sasl.Server, error) {
 func (s *submission) Reset()        { s.to = nil }
 func (s *submission) Logout() error { return nil }
 
-// Mail ignores the sender, because Resend has an address of its own for bounces. The
-// From field is checked later.
+// Mail ignores the sender. Bounces go to the user's own address, whatever the app
+// says. The From field is checked later.
 func (s *submission) Mail(string, *smtp.MailOptions) error {
 	if s.check == nil {
 		return errSignInFirst
@@ -145,30 +143,27 @@ func (s *submission) Data(r io.Reader) error {
 		s.log.Error("can't look up an address", "account", s.id, "err", err)
 		return errTryLater
 	}
-	// An app that got no answer sends the same message again. Without an ID, nothing
-	// says that it is the same and not one more.
-	id, _ := message.Parse(raw).Header.Last("Message-ID")
-	if id == "" {
-		id = rand.Text()
-	}
-	err = s.sender.Send(ctx, account, address, outbound.Message{Raw: raw, Recipients: s.to, ID: id})
-	var refusal *outbound.Refusal
-	switch {
-	case err == nil:
+	err = s.sender.Send(ctx, account, address, raw, s.to)
+	var failure *outbound.Error
+	if err == nil {
 		return nil
-	case errors.As(err, &refusal):
-		code := smtp.EnhancedCode{5, 6, 0}
-		switch refusal.Reason {
-		case outbound.ForbiddenFrom, outbound.NotAllowed:
-			code = smtp.EnhancedCode{5, 7, 1}
-		case outbound.TooLarge:
-			code = smtp.EnhancedCode{5, 3, 4}
-		}
-		return &smtp.SMTPError{Code: 554, EnhancedCode: code, Message: oneLine(refusal.Detail)}
-	case !errors.Is(err, outbound.ErrUnavailable):
+	} else if !errors.As(err, &failure) {
 		s.log.Error("can't send a message", "account", s.id, "err", err)
+		return errTryLater
 	}
-	return errTryLater
+	answer := &smtp.SMTPError{Code: 554, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: oneLine(failure.Detail)}
+	switch failure.Reason {
+	case outbound.Unavailable:
+		answer.Code, answer.EnhancedCode = 451, smtp.EnhancedCode{4, 4, 0}
+	case outbound.Uncertain:
+		// A permanent error, or some apps would send the message again by themselves.
+		answer.EnhancedCode = smtp.EnhancedCode{5, 4, 0}
+	case outbound.NoRecipients, outbound.InvalidRecipients:
+		answer.EnhancedCode = smtp.EnhancedCode{5, 1, 1}
+	case outbound.TooLarge:
+		answer.Code, answer.EnhancedCode = 552, smtp.EnhancedCode{5, 3, 4}
+	}
+	return answer
 }
 
 // oneLine returns text that fits in an SMTP response.
