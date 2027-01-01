@@ -291,3 +291,28 @@ func TestSecretsStayOffTheNetworkAndLogs(t *testing.T) {
 		}
 	})
 }
+
+func TestTokenWithoutAddress(t *testing.T) {
+	c, p := setup(t)
+	p.set(func() {
+		p.tokens["unverified"] = claims("x", bob, "email_verified", false)
+		p.tokens["stranger"] = claims("y", "carol@example.com")
+		p.tokens["renamed"] = claims("a", "new@example.com")
+	})
+	id, email, _, err := c.CheckToken(t.Context(), "alice-1", home)
+	if err != nil || email != alice {
+		t.Fatalf("got %q, %v", email, err)
+	}
+	if same, _, err := c.Check(t.Context(), alice, "alice-2", home); err != nil || same != id {
+		t.Errorf("the password leads to %q, %v, and the token to %q", same, err, id)
+	}
+	// The account belongs to the person now, whatever their email is.
+	if same, _, _, err := c.CheckToken(t.Context(), "renamed", home); err != nil || same != id {
+		t.Errorf("got %q, %v, want %q", same, err, id)
+	}
+	for _, token := range []string{"", "wrong", "unverified", "stranger"} {
+		if _, _, _, err := c.CheckToken(t.Context(), token, home); !errors.Is(err, ErrRefused) {
+			t.Errorf("%q: %v", token, err)
+		}
+	}
+}

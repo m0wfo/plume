@@ -119,7 +119,7 @@ func (s *session) Append(path string, r imap.LiteralReader, options *imap.Append
 	}
 	keywords, deleted := storeFlags(options.Flags)
 	email, err := s.account.Add(s.ctx, store.NewEmail{
-		Mailbox:    to.ID,
+		Mailboxes:  []store.MailboxID{to.ID},
 		Message:    message,
 		ReceivedAt: options.Time,
 		Keywords:   keywords,

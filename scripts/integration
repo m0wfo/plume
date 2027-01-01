@@ -16,6 +16,9 @@ export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testsecret
 # A database of its own for the test that kills it, because other tests run at the
 # same time.
 export PLUME_TEST_CRASH_DATABASE_URI='mongodb://plume:Test-only-1@127.0.0.1:10261/?tls=true&tlsInsecure=true&directConnection=true'
+# And one for the test that kills processes in the middle of a transaction, which
+# holds up new indexes on the whole server.
+export PLUME_TEST_KILL_DATABASE_URI='mongodb://plume:Test-only-1@127.0.0.1:10262/?tls=true&tlsInsecure=true&directConnection=true'
 # This kills the processes that Postgres has started. Postgres then stops whatever
 # else is going on, and recovers from its log, as after a power cut.
 export PLUME_TEST_CRASH_COMMAND='docker compose exec -T --user root documentdb-crash bash -c "

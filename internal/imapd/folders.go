@@ -192,7 +192,7 @@ func (s *session) Status(path string, options *imap.StatusOptions) (*imap.Status
 
 func (s *session) status(f folder, options *imap.StatusOptions) (*imap.StatusData, error) {
 	var (
-		count                   = uint32(f.Counts.Emails)
+		count                   = uint32(f.Counts.Emails + f.Counts.Deleted)
 		uidNext                 = f.UIDNext
 		recent, unseen, deleted uint32
 		size, deletedSize       int64

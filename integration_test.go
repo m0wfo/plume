@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -16,9 +17,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"git.sr.ht/~rockorager/go-jmap"
+	_ "git.sr.ht/~rockorager/go-jmap/core"
+	"git.sr.ht/~rockorager/go-jmap/core/push"
+	"git.sr.ht/~rockorager/go-jmap/mail"
+	"git.sr.ht/~rockorager/go-jmap/mail/email"
+	"git.sr.ht/~rockorager/go-jmap/mail/mailbox"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-smtp"
@@ -27,7 +35,7 @@ import (
 )
 
 // The tests in this file run plume as a process of its own, as in production, and
-// use it only over SMTP and IMAP.
+// use it only over SMTP, IMAP and JMAP.
 
 const (
 	runVariable = "PLUME_TEST_RUN"
@@ -46,11 +54,11 @@ func TestMain(m *testing.M) {
 
 // plume is a running plume process.
 type plume struct {
-	cmd                *exec.Cmd
-	smtpAddr, imapAddr string
+	cmd                          *exec.Cmd
+	smtpAddr, imapAddr, jmapAddr string
 }
 
-var startedLine = regexp.MustCompile(`msg="plume started" smtp=(\S+) imap=(\S+)`)
+var startedLine = regexp.MustCompile(`msg="plume started" smtp=(\S+) imap=(\S+) jmap=(\S+)`)
 
 // provider returns the URL of an identity provider that knows one app password.
 // All tests share it, because an account belongs to a user of one provider.
@@ -78,7 +86,7 @@ func startPlume(t *testing.T, storage ...string) *plume {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(os.Args[0], "--config="+config, "--smtp-addr=127.0.0.1:0", "--imap-addr=127.0.0.1:0")
+	cmd := exec.Command(os.Args[0], "--config="+config, "--smtp-addr=127.0.0.1:0", "--imap-addr=127.0.0.1:0", "--jmap-addr=127.0.0.1:0")
 	cmd.Env = append(os.Environ(), runVariable+"=1", clientSecretVariable+"=secret")
 	cmd.Env = append(cmd.Env, storage...)
 	stderr, err := cmd.StderrPipe()
@@ -109,7 +117,7 @@ func startPlume(t *testing.T, storage ...string) *plume {
 	})
 	select {
 	case match := <-started:
-		p.smtpAddr, p.imapAddr = match[1], match[2]
+		p.smtpAddr, p.imapAddr, p.jmapAddr = match[1], match[2], match[3]
 	case <-ended:
 		t.Fatal("plume stopped")
 	case <-time.After(time.Minute):
@@ -395,6 +403,157 @@ func testSyncWithMbsync(t *testing.T, storage ...string) {
 	if !maps.Equal(server, want) {
 		t.Errorf("the server has %v\nwant %v", server, want)
 	}
+}
+
+// TestJMAPClient uses plume with a JMAP client library. It looks at a mailbox as a
+// web app would, changes it while mail arrives, and finds everything again after a
+// crash.
+func TestJMAPClient(t *testing.T) {
+	t.Parallel()
+	t.Run("memory", func(t *testing.T) { testJMAPClient(t, false) })
+	t.Run("servers", func(t *testing.T) { testJMAPClient(t, true, onServers(t, testservers.DatabaseURI(t))...) })
+}
+
+func testJMAPClient(t *testing.T, crash bool, storage ...string) {
+	p := startPlume(t, storage...)
+	if err := p.send("one"); err != nil {
+		t.Fatal(err)
+	}
+	c := p.jmap(t)
+	me := c.Session.PrimaryAccounts[mail.URI]
+
+	// Listen, then let more mail arrive.
+	events := make(chan string, 100)
+	stream := &push.EventSource{Client: c, Handler: func(change *jmap.StateChange) { events <- change.Changed[me]["Email"] }}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		stream.Listen()
+	}()
+	for arrived := false; !arrived; {
+		if err := p.send("two"); err != nil { // the store keeps it only once
+			t.Fatal(err)
+		}
+		if err := p.send(fmt.Sprint("more", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-events:
+			arrived = true
+		case <-time.After(100 * time.Millisecond): // it may not have been listening yet
+		}
+	}
+
+	folders := jmapCall[*mailbox.GetResponse](t, c, &mailbox.Get{Account: me})
+	byRole := make(map[mailbox.Role]jmap.ID)
+	for _, f := range folders.List {
+		byRole[f.Role] = f.ID
+	}
+	find := func(text string) []*email.Email {
+		t.Helper()
+		var req jmap.Request
+		query := req.Invoke(&email.Query{Account: me, Filter: &email.FilterCondition{Text: text}})
+		req.Invoke(&email.Get{Account: me, FetchTextBodyValues: true, ReferenceIDs: &jmap.ResultReference{ResultOf: query, Name: "Email/query", Path: "/ids"}})
+		resp, err := c.Do(&req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := resp.Responses[len(resp.Responses)-1].Args.(*email.GetResponse)
+		if !ok {
+			t.Fatalf("got %+v", resp.Responses[0].Args)
+		}
+		return got.List
+	}
+	two := find("two")
+	if len(two) != 1 || two[0].Subject != "two" || two[0].Preview != "Hi" || !two[0].MailboxIDs[byRole[mailbox.RoleInbox]] {
+		t.Fatalf("found %+v", two)
+	}
+
+	file, err := c.Upload(me, strings.NewReader("attached"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := jmapCall[*email.SetResponse](t, c, &email.Set{
+		Account: me,
+		Create: map[jmap.ID]*email.Email{"draft": {
+			MailboxIDs: map[jmap.ID]bool{byRole[mailbox.RoleDrafts]: true}, Keywords: map[string]bool{"$draft": true},
+			Subject: "Re: two", InReplyTo: two[0].MessageID, To: two[0].From,
+			BodyValues:  map[string]*email.BodyValue{"1": {Value: "Héllo"}},
+			TextBody:    []*email.BodyPart{{PartID: "1", Type: "text/plain"}},
+			Attachments: []*email.BodyPart{{BlobID: file.ID, Type: "text/plain", Name: "a.txt"}},
+		}},
+		Update: map[jmap.ID]jmap.Patch{two[0].ID: {"keywords/$seen": true, "mailboxIds": map[jmap.ID]bool{byRole[mailbox.RoleArchive]: true}}},
+	})
+	if len(set.NotCreated)+len(set.NotUpdated) > 0 || set.Created["draft"] == nil || set.Created["draft"].ThreadID != two[0].ThreadID {
+		t.Fatalf("set = %+v", set)
+	}
+
+	check := func() {
+		t.Helper()
+		draft := find("héllo")
+		if len(draft) != 1 || len(draft[0].Attachments) != 1 || draft[0].BodyValues[draft[0].TextBody[0].PartID].Value != "Héllo" {
+			t.Fatalf("draft = %+v", draft)
+		}
+		r, err := c.Download(me, draft[0].Attachments[0].BlobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if data, err := io.ReadAll(r); err != nil || string(data) != "attached" {
+			t.Errorf("attachment = %q, %v", data, err)
+		}
+		// An IMAP client sees the same.
+		for folder, want := range map[string]string{"Drafts": "Re: two [\\Draft]", "Archive": "two [\\Seen]"} {
+			if _, msgs := p.read(t, folder); len(msgs) != 1 || fmt.Sprint(msgs[0].Envelope.Subject, " ", msgs[0].Flags) != want {
+				t.Errorf("%s has %+v, want %s", folder, msgs, want)
+			}
+		}
+	}
+	check()
+	if crash {
+		p.kill()
+		p = startPlume(t, storage...)
+		c = p.jmap(t)
+		check()
+	}
+
+	// The stream must not keep plume from stopping.
+	if !crash {
+		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-ended:
+	case <-time.After(4 * time.Second): // less than plume gives connections to finish
+		t.Error("the stream is still open")
+	}
+}
+
+// jmap signs in with a JMAP client.
+func (p *plume) jmap(t *testing.T) *jmap.Client {
+	t.Helper()
+	c := (&jmap.Client{SessionEndpoint: "http://" + p.jmapAddr + "/.well-known/jmap"}).WithBasicAuth(testUser, appPassword)
+	if err := c.Authenticate(); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// jmapCall calls one method.
+func jmapCall[Response any](t *testing.T, c *jmap.Client, m jmap.Method) Response {
+	t.Helper()
+	var req jmap.Request
+	req.Invoke(m)
+	resp, err := c.Do(&req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := resp.Responses[0].Args.(Response)
+	if !ok {
+		t.Fatalf("%s: %+v", m.Name(), resp.Responses[0].Args)
+	}
+	return r
 }
 
 // maildir is a copy of a mailbox that mbsync keeps.

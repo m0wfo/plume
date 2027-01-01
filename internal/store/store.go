@@ -18,12 +18,15 @@ var (
 	ErrNoAccount   = errors.New("no such account")
 	ErrNoMailbox   = errors.New("no such mailbox")
 	ErrNoEmail     = errors.New("no such email")
+	ErrNoBlob      = errors.New("no such blob")
 	ErrConflict    = errors.New("belongs to another account")
 	ErrDisabled    = errors.New("account disabled")
 	ErrNotOwner    = errors.New("the account belongs to someone else")
 	ErrAccountFull = errors.New("account full")
 	// ErrChanged means that an email has changed since the caller last saw it.
 	ErrChanged = errors.New("changed in the meantime")
+	// ErrLastMailbox means that an email would be in no mailbox any more.
+	ErrLastMailbox = errors.New("the email has to be in a mailbox")
 	// ErrStateTooOld means that the changes since a state are no longer known, so
 	// the client has to start from scratch.
 	ErrStateTooOld = errors.New("state too old")
@@ -177,6 +180,21 @@ func (s *Store) SignIn(ctx context.Context, address string, login Login, verifie
 		return "", ErrNotOwner
 	}
 	return entry.ID, s.backend.Directory.Link(ctx, entry.ID, login)
+}
+
+// SignInLogin returns the account of a login. If it has none yet, it gets the one
+// whose address is its verified email, as in SignIn. The errors are the same.
+func (s *Store) SignInLogin(ctx context.Context, login Login, verifiedEmail string) (AccountID, error) {
+	entry, err := s.backend.Directory.FindLogin(ctx, login)
+	switch {
+	case errors.Is(err, ErrNoAccount):
+		return s.SignIn(ctx, verifiedEmail, login, verifiedEmail)
+	case err != nil:
+		return "", err
+	case entry.Disabled:
+		return "", ErrDisabled
+	}
+	return entry.ID, nil
 }
 
 // Open returns an account. Everyone in this process shares it, so that they hear

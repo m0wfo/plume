@@ -41,7 +41,7 @@ func TestConfig(t *testing.T) {
 	}
 }
 
-func TestListenIMAP(t *testing.T) {
+func TestListenBehindProxy(t *testing.T) {
 	for _, tt := range []struct {
 		addr, proxy string
 		ok          bool
@@ -52,8 +52,9 @@ func TestListenIMAP(t *testing.T) {
 		{"0.0.0.0:0", "none", false},
 		{":0", "plain", true},
 		{":0", "proxy-protocol", true},
+		{":0", "x-forwarded-for", true},
 	} {
-		l, err := listenIMAP(tt.addr, tt.proxy)
+		l, err := listenBehindProxy(tt.addr, tt.proxy, "--imap-proxy")
 		if err == nil {
 			l.Close()
 		}
@@ -64,7 +65,7 @@ func TestListenIMAP(t *testing.T) {
 }
 
 func TestProxyProtocol(t *testing.T) {
-	l, err := listenIMAP("127.0.0.1:0", "proxy-protocol")
+	l, err := listenBehindProxy("127.0.0.1:0", "proxy-protocol", "--imap-proxy")
 	if err != nil {
 		t.Fatal(err)
 	}

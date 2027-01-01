@@ -1,8 +1,11 @@
 package store
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"io"
+	"regexp"
 	"slices"
 	"sync"
 	"time"
@@ -101,6 +104,39 @@ func (a *Account) Emails(ctx context.Context, ids []EmailID) ([]Email, State, er
 	return emails, state, nil
 }
 
+// List returns the emails in a mailbox, or all of them if the ID is empty, in any
+// order. Their Envelope and Content.Preview are empty.
+func (a *Account) List(ctx context.Context, id MailboxID) ([]Email, State, error) {
+	state, err := a.State(ctx)
+	if err != nil {
+		return nil, State{}, err
+	}
+	emails, err := a.db.List(ctx, id)
+	return emails, state, err
+}
+
+// Threads returns the emails of each thread that exists, oldest first. Like JMAP, it
+// leaves out emails whose placements are all marked \Deleted.
+func (a *Account) Threads(ctx context.Context, ids []ThreadID) (map[ThreadID][]EmailID, State, error) {
+	state, err := a.State(ctx)
+	if err != nil {
+		return nil, State{}, err
+	}
+	records, err := a.db.EmailsInThreads(ctx, ids)
+	if err != nil {
+		return nil, State{}, err
+	}
+	records = slices.DeleteFunc(records, func(r EmailRecord) bool { return len(r.Shown()) == 0 })
+	slices.SortFunc(records, func(a, b EmailRecord) int {
+		return cmp.Or(a.ReceivedAt.Compare(b.ReceivedAt), cmp.Compare(a.Created, b.Created))
+	})
+	threads := make(map[ThreadID][]EmailID)
+	for _, r := range records {
+		threads[r.Thread] = append(threads[r.Thread], r.ID)
+	}
+	return threads, state, nil
+}
+
 // Index returns every email in a mailbox, in UID order.
 func (a *Account) Index(ctx context.Context, id MailboxID) ([]IndexEntry, State, error) {
 	mailboxes, state, err := a.Mailboxes(ctx)
@@ -130,6 +166,24 @@ func (a *Account) Raw(ctx context.Context, id EmailID) (io.ReadCloser, error) {
 		return nil, err
 	}
 	return &exactReader{r, records[0].Size}, nil
+}
+
+// Blob reads a raw message or an upload, or returns ErrNoBlob.
+func (a *Account) Blob(ctx context.Context, id BlobID) (io.ReadCloser, error) {
+	// The ID comes from a client, and must not lead to another account.
+	if !blobID.MatchString(string(id)) {
+		return nil, ErrNoBlob
+	}
+	return a.blobs.Get(ctx, a.blobKey(id), 0, -1)
+}
+
+var blobID = regexp.MustCompile(`^b[0-9a-z]{26}$`)
+
+// Upload keeps data for about a day. To keep it longer, make it part of an email,
+// which gets a blob of its own.
+func (a *Account) Upload(ctx context.Context, data []byte) (BlobID, error) {
+	id := BlobID(newID("b"))
+	return id, a.blobs.Put(ctx, a.blobKey(id), bytes.NewReader(data), int64(len(data)))
 }
 
 func (a *Account) blobKey(id BlobID) string { return string(a.id) + "/" + string(id) }

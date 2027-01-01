@@ -36,7 +36,7 @@ const (
 func Each(t *testing.T, test func(t *testing.T, backend store.Backend)) {
 	t.Parallel()
 	t.Run("memory", func(t *testing.T) { test(t, memory.New()) })
-	t.Run("servers", func(t *testing.T) { test(t, Connect(t, Prefix(t, DatabaseURI(t)))) })
+	t.Run("servers", func(t *testing.T) { test(t, Connect(t, DatabaseURI(t), Prefix(t, DatabaseURI(t)))) })
 }
 
 // Missing skips a test that lacks something, or fails it in the integration suite.
@@ -97,11 +97,10 @@ func Prefix(t *testing.T, databaseURI string) string {
 }
 
 // Connect connects to the servers until the test ends.
-func Connect(t *testing.T, prefix string) store.Backend {
+func Connect(t *testing.T, databaseURI, prefix string) store.Backend {
 	t.Helper()
-	DatabaseURI(t)
 	Bucket(t)
-	backend, stop, err := Dial(t.Context(), prefix)
+	backend, stop, err := Dial(t.Context(), databaseURI, prefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,12 +109,12 @@ func Connect(t *testing.T, prefix string) store.Backend {
 }
 
 // Dial is Connect for a process that a test started. Call the function when done.
-func Dial(ctx context.Context, prefix string) (store.Backend, func(), error) {
+func Dial(ctx context.Context, databaseURI, prefix string) (store.Backend, func(), error) {
 	bucket, err := s3.Open(ctx, os.Getenv(bucketVariable), os.Getenv(endpointVariable))
 	if err != nil {
 		return store.Backend{}, nil, err
 	}
-	db, err := mongodb.Connect(ctx, os.Getenv(databaseVariable), prefix)
+	db, err := mongodb.Connect(ctx, databaseURI, prefix)
 	if err != nil {
 		return store.Backend{}, nil, err
 	}

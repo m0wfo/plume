@@ -40,7 +40,7 @@ says how it is encoded).
 flowchart TB
   smtp[SMTP server] --> store
   imap[IMAP server<br/>go-imap] --> store
-  jmap[JMAP server<br/>later] --> store
+  jmap[JMAP server] --> store
   store["mail store<br/>IDs, UIDs, changes, threads, counts"]
   store --> dir[Directory]
   store --> meta[MetaStore]
@@ -212,12 +212,25 @@ How each protocol sees them:
 | Mailbox | `Mailbox`, a tree by `parentId` | A path such as `Work/Invoices`, built from the tree |
 | Email | `Email` | One message in each mailbox it is filed in |
 | Placement `uid` | Not shown | `UID` |
-| Placement `deleted` | Not shown, as JMAP has no such state | `\Deleted`, in that mailbox only |
+| Placement `deleted` | The email is [not in that mailbox](#deleted-in-jmap) | `\Deleted`, in that mailbox only |
 | Keywords | `keywords`, such as `$seen` | `\Seen`, `\Answered`, `\Flagged`, `\Draft` and custom flags |
 | `modSeq` | State strings | `MODSEQ`, if CONDSTORE is added |
 | Email ID, thread ID, mailbox ID | `id`, `threadId`, `mailboxIds` | `EMAILID`, `THREADID`, `MAILBOXID`, if OBJECTID is added |
 
+All JMAP types share one state: the account's `modSeq`, after its `historyId`. A client may hear that emails changed when only a mailbox did, and then
+gets an empty list. Partway through a long list of changes, the state also has the number where the list began. Without it, an email that arrived
+after that and has changed since would be reported as changed, although the client never heard of it.
+
 Sequence numbers are not stored. They depend on what one IMAP connection has been told, so the IMAP server keeps them.
+
+### Deleted in JMAP
+
+[JMAP forbids](https://datatracker.ietf.org/doc/html/rfc8621#section-4.1.1) showing a message that an IMAP client has marked `\Deleted` but not
+removed yet. So to JMAP, an email isn't in a mailbox where it is marked, and if that is all of its mailboxes, it doesn't exist:
+
+- It is in no list, thread, search or count. Changing or destroying it fails as if it weren't there.
+- Marking it counts as destroying it. If the mark is cleared, it is created again, with the same ID. `toggledModSeq` has the last such change.
+- A mailbox that has only such emails can be destroyed as if it were empty.
 
 ### IDs
 
@@ -236,7 +249,7 @@ because a thread ID can't change without giving the email a new ID.
 
 ## Documents
 
-Each account's database has four collections. Comments mark fields that aren't obvious. `v` is the document's schema version.
+Each account's database has three collections. Comments mark fields that aren't obvious. `v` is the document's schema version.
 
 **`account`** has one document:
 
@@ -261,7 +274,7 @@ Each account's database has four collections. Comments mark fields that aren't o
   role: null,                     // "inbox", "sent", "trash", and so on
   sortOrder: 10, isSubscribed: true,
   uidValidity: NumberLong(1798631261), uidNext: NumberLong(58),
-  counts: { emails: 57, unreadEmails: 3, threads: 41, unreadThreads: 2 },
+  counts: { emails: 57, unreadEmails: 3, threads: 41, unreadThreads: 2, deleted: 1 },  // deleted ones are in no other count
   createdModSeq: NumberLong(12), propsModSeq: NumberLong(12), modSeq: NumberLong(4182)
 }
 ```
@@ -288,31 +301,28 @@ Each account's database has four collections. Comments mark fields that aren't o
   keywords: ["$flagged", "$seen"],              // lowercase, sorted
 
   createdModSeq: NumberLong(4180), modSeq: NumberLong(4182),
+  toggledModSeq: NumberLong(4181),              // the last change that hid it from JMAP or showed it again, if any
 
   parser: 1,                                    // everything below can be rebuilt from the raw message
   envelope: { subject: "Re: Lunch tomorrow?", sentAt: ISODate("…"), from: [{ name: "Bob", email: "bob@example.org" }],
               to: […], cc: […], bcc: […], replyTo: […], sender: […], messageId: […], inReplyTo: […], references: […] },
-  structure: { type: "multipart/mixed", parts: [{ type: "text/plain", offset: 812, length: 340, … }, …] },
   preview: "Sounds good, see you at…", hasAttachment: true
 }
 ```
 
 - `keywords` is an array, not an object, because keywords can contain `.` and start with `$`, which are awkward in field names.
-- `structure` holds the byte range of each part, so opening one attachment doesn't download the whole message.
+- The MIME structure is not stored. plume limits messages to 10 MiB by default, so it reads the whole message to show its text or an
+  attachment. The byte range of each part could be added later.
+- `parser` is missing from emails that were stored before previews were. They are then read from the raw message.
 - Parsed fields have size limits. A message that exceeds them is marked, and read from its raw form instead.
 
 **Deleted emails** shrink to a marker, in place: `_id`, `threadId`, `uidKeys`, `deliveryKey`, `size`, `receivedAt`, `createdModSeq`,
-`modSeq`, `destroyedAt`, and `blobId` until the object is gone. No subject, address or preview is kept. A deleted mailbox does the same.
+`modSeq`, `toggledModSeq`, `destroyedAt`, and `blobId` until the object is gone. No subject, address or preview is kept. A deleted mailbox does the same.
 Markers go after 30 days, the period for which
 [JMAP asks servers to remember changes](https://datatracker.ietf.org/doc/html/rfc8620#section-5.2).
 
-**`blobs`** will track each stored object, including JMAP uploads that no email uses yet. It comes with JMAP uploads. Until then, every
-object belongs to an email, and the email's `blobId` is enough:
-
-```js
-{ _id: "b01kdq…", v: 1, size: NumberLong(48211), sha256: BinData(0, "…"), encoding: "identity",
-  type: "message/rfc822", createdAt: ISODate("…"), uploadExpiresAt: null }
-```
+**Uploads** over JMAP are objects without a record. An email that uses one gets an object of its own, and [clean-up](#raw-messages-in-object-storage)
+removes the upload after about a day.
 
 ### Indexes
 
@@ -324,7 +334,6 @@ object belongs to an email, and the email's `blobId` is enough:
 | `emails` | `threadId, receivedAt` | Showing a thread |
 | `emails` | `threadKeys`, `deliveryKey`, `blobId`, `destroyedAt`, each alone | Threading, repeated deliveries, clean-up |
 | `mailboxes` | `modSeq` and `nameKey`, both unique | Changes, and no two siblings with one name |
-| `blobs` | `uploadExpiresAt` | Clean-up |
 
 The unique indexes on `modSeq` and `uidKeys` are a safety net. Transactions already prevent duplicates, but if a bug breaks
 that, the write fails instead of corrupting the mailbox.
@@ -359,7 +368,8 @@ type Mailbox struct {
 	Created, PropsChanged, Changed ModSeq
 }
 
-type MailboxCounts struct{ Emails, UnreadEmails, Threads, UnreadThreads int64 }
+// Emails that are marked \Deleted are only in Deleted.
+type MailboxCounts struct{ Emails, UnreadEmails, Threads, UnreadThreads, Deleted int64 }
 
 type Placement struct {
 	Mailbox MailboxID
@@ -376,12 +386,10 @@ type Email struct {
 	Placements []Placement
 	Keywords   []Keyword
 
-	Envelope      Envelope
-	Structure     Part
-	Preview       string
-	HasAttachment bool
+	Envelope Envelope
+	Content  Content // the preview, and whether there is an attachment
 
-	Created, Changed ModSeq
+	Created, Changed, Toggled ModSeq
 }
 
 type Envelope struct {
@@ -392,15 +400,6 @@ type Envelope struct {
 }
 
 type Address struct{ Name, Email string }
-
-// Part is a node of the MIME tree. Offset and Length locate its encoded body
-// in the raw message.
-type Part struct {
-	ID, Type, Charset, Encoding string
-	Disposition, Filename, CID  string
-	Offset, Length              int64
-	Parts                       []Part
-}
 ```
 
 ## The store boundary
@@ -424,17 +423,18 @@ type Account interface {
 	Mailboxes(ctx context.Context) ([]Mailbox, State, error)
 	Emails(ctx context.Context, ids []EmailID) ([]Email, State, error)
 	Threads(ctx context.Context, ids []ThreadID) (map[ThreadID][]EmailID, State, error)
-	Query(ctx context.Context, q Query) (ids []EmailID, state State, err error)
+	// List returns the emails in a mailbox, or all of them, without their
+	// envelopes and previews. JMAP queries start with it.
+	List(ctx context.Context, id MailboxID) ([]Email, State, error)
 	// Index returns the UID, flags and change number of every email in a
 	// mailbox, in UID order. An IMAP session loads it on SELECT.
 	Index(ctx context.Context, id MailboxID) ([]IndexEntry, State, error)
 
 	// Raw returns the exact message: Email.Size bytes.
 	Raw(ctx context.Context, id EmailID) (io.ReadCloser, error)
-	// PartBody returns the decoded body of one part.
-	PartBody(ctx context.Context, id EmailID, part string) (io.ReadCloser, error)
-	OpenBlob(ctx context.Context, id BlobID) (io.ReadCloser, error)
-	Upload(ctx context.Context, mediaType string, r io.Reader) (BlobID, int64, error)
+	// Blob returns a raw message or an upload.
+	Blob(ctx context.Context, id BlobID) (io.ReadCloser, error)
+	Upload(ctx context.Context, data []byte) (BlobID, error)
 
 	Deliver(ctx context.Context, d Delivery) (Email, error)
 	Add(ctx context.Context, a NewEmail) (Email, error) // IMAP APPEND, JMAP Email/import
@@ -442,7 +442,7 @@ type Account interface {
 	// Remove takes emails out of one mailbox. An email in no other mailbox is
 	// destroyed.
 	Remove(ctx context.Context, from MailboxID, ids []EmailID) ([]Result, error)
-	Destroy(ctx context.Context, ids []EmailID) ([]Result, error)
+	Destroy(ctx context.Context, ids []EmailID) (missing []EmailID, err error)
 
 	CreateMailbox(ctx context.Context, m NewMailbox) (Mailbox, error)
 	UpdateMailbox(ctx context.Context, id MailboxID, u MailboxUpdate) (Mailbox, error)
@@ -465,6 +465,8 @@ type EmailUpdate struct {
 	SetKeywords      *[]Keyword
 	AddTo            []MailboxID
 	RemoveFrom       []MailboxID
+	SetMailboxes     *[]MailboxID // instead of the two above
+	HideDeleted      bool         // JMAP: treat mailboxes where it is marked \Deleted as above
 	SetDeleted       map[MailboxID]bool
 }
 ```
@@ -503,8 +505,8 @@ type EmailUpdate struct {
 
 - Nothing is atomic across accounts.
 - `Watch` only says "look again", and may be a few seconds late if another process made the change. Callers find out what changed with `Changes`, or by comparing `Index`.
-- `Query` returns `ErrUnsupported` for text inside messages. Until there is a search index, IMAP `SEARCH BODY` has to read each
-  message from object storage.
+- Nothing searches inside messages quickly. Until there is a search index, IMAP `SEARCH BODY` and JMAP's `text` and `body` filters have to read each
+  message that the other conditions leave over from object storage.
 
 ## How a write works
 
@@ -522,7 +524,7 @@ sequenceDiagram
   P->>D: begin, add 1 to transactions
   Note over D: other writers wait
   P->>D: read mailbox, get UID 57
-  P->>D: insert email and blob record
+  P->>D: insert email
   P->>D: update mailbox counts and next UID
   P->>D: commit
   P-->>S: delivered
@@ -552,11 +554,10 @@ with the database itself killed. No confirmed message was lost or stored twice.
 
 ### New mail in other processes
 
-An IMAP `IDLE` connection may be on a different process from the one that delivers. Neither database has change streams today, so:
+An IMAP `IDLE` connection or a JMAP event stream may be on a different process from the one that delivers. Neither database has change streams today, so:
 
 1. Within a process, `Watch` fires at once.
-2. Across processes, each process reads `modSeq` every few seconds for the accounts that have a client waiting. That is one small
-   read per account, however many clients are connected.
+2. Across processes, each JMAP event stream reads `modSeq` every 5 seconds. That is one small read for each stream. IMAP `IDLE` doesn't do this yet.
 
 This needs no extra service. If a few seconds is too slow, or the reads cost too much, a message bus or change streams can sit
 behind `Watch` later without changing anything above it. Losing a message on that bus would only cause a delay.
@@ -579,12 +580,11 @@ type BlobStore interface {
 }
 ```
 
-`Account.Raw` and `Account.PartBody` join the two sides: they look up the email in the database, then stream the right bytes
-from object storage. Lists, flags, threads and envelopes never touch object storage.
+`Account.Raw` joins the two sides: it looks up the email in the database, then streams the message from object storage. Lists, flags, threads and envelopes never touch object storage.
 
 Clean-up can run in any process. It deletes the object of an email destroyed more than 24 hours ago, unless another email uses it. It also removes
 expired uploads, and objects older than a day that no email uses. A new email always brings a new object, so nothing can start using one that is about
-to go. When there are uploads, it has to remove the blob record in a transaction first. Deleting an account empties its database and its
+to go. Deleting an account empties its database and its
 prefix.
 
 ## Rules for the database
@@ -624,6 +624,9 @@ but Invar indexes every combination of the two, so it would refuse valid message
 - **A new account** has `INBOX`, `Drafts`, `Sent`, `Archive`, `Junk` and `Trash`, each with its role. If apps created their own, each would
   use other names. All but `INBOX` can be deleted.
 - **If a folder is deleted while a client has it open**, the client is told that all of its messages are gone.
+- **A JMAP client can't send a message's last mailbox away.** It has to destroy the message instead.
+- **`ifInState`** is checked once, before the first change of a JMAP call. Another client can still change something in the meantime, but each patch
+  changes only the keywords and mailboxes that it names.
 - **A subscription** is a property of the folder, as in JMAP, and is deleted with it.
 - **`\Recent`** is not supported. IMAP4rev2 removed it.
 
@@ -632,6 +635,7 @@ but Invar indexes every combination of the two, so it would refuse valid message
 - Writes to one account happen one at a time, however many processes there are. That limits one very busy mailbox, not plume as a
   whole.
 - A flag change is a transaction of two or three small writes, not one.
+- A JMAP query reads a small record for every message in the folder, or in the account if no folder is given. `Email/queryChanges` does too.
 - Opening a mailbox over IMAP reads one small record for every message in it. That is fine for tens of thousands. Beyond that, a
   process can cache the list and use `Changes` to keep it current.
 - Processes with waiting clients keep reading `modSeq`, so an account's Invar instance can't go idle while a client is connected.

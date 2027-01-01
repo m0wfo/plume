@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"fmt"
 	"io"
 	"iter"
 	"maps"
@@ -193,10 +192,16 @@ func (db *metaDB) Index(ctx context.Context, id store.MailboxID) ([]store.IndexE
 	return db.data.Index(ctx, id)
 }
 
-func (db *metaDB) EmailsInThread(ctx context.Context, id store.ThreadID) ([]store.EmailRecord, error) {
+func (db *metaDB) List(ctx context.Context, id store.MailboxID) ([]store.Email, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	return db.data.EmailsInThread(ctx, id)
+	return db.data.List(ctx, id)
+}
+
+func (db *metaDB) EmailsInThreads(ctx context.Context, ids []store.ThreadID) ([]store.EmailRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.data.EmailsInThreads(ctx, ids)
 }
 
 func (db *metaDB) EmailsByThreadKey(ctx context.Context, keys []string) ([]store.EmailRecord, error) {
@@ -282,8 +287,24 @@ func (d *data) Index(_ context.Context, id store.MailboxID) ([]store.IndexEntry,
 	return entries, nil
 }
 
-func (d *data) EmailsInThread(ctx context.Context, id store.ThreadID) ([]store.EmailRecord, error) {
-	emails, err := d.Emails(ctx, d.threads[id])
+func (d *data) List(_ context.Context, id store.MailboxID) ([]store.Email, error) {
+	var emails []store.Email
+	for _, email := range d.emails {
+		if email.DestroyedAt.IsZero() && (id == "" ||
+			slices.ContainsFunc(email.Placements, func(p store.Placement) bool { return p.Mailbox == id })) {
+			email.Envelope, email.Content.Preview = store.Envelope{}, ""
+			emails = append(emails, email.Email)
+		}
+	}
+	return emails, nil
+}
+
+func (d *data) EmailsInThreads(ctx context.Context, ids []store.ThreadID) ([]store.EmailRecord, error) {
+	var inThreads []store.EmailID
+	for _, id := range ids {
+		inThreads = append(inThreads, d.threads[id]...)
+	}
+	emails, err := d.Emails(ctx, inThreads)
 	return slices.DeleteFunc(emails, func(e store.EmailRecord) bool { return !e.DestroyedAt.IsZero() }), err
 }
 
@@ -406,7 +427,7 @@ func (s *blobStore) Get(_ context.Context, key string, offset, length int64) (io
 	defer s.mu.RUnlock()
 	blob, ok := s.blobs[key]
 	if !ok {
-		return nil, fmt.Errorf("no blob %s", key)
+		return nil, store.ErrNoBlob
 	}
 	if length < 0 {
 		length = int64(len(blob.data)) - offset

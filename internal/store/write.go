@@ -92,12 +92,12 @@ func (t *txn) place(m *MailboxRecord) Placement {
 	return p
 }
 
-// putEmail saves an email, and updates the counts of the mailboxes it is or was
-// in. old is the zero record if the email is new.
-func (t *txn) putEmail(ctx context.Context, old, email EmailRecord) error {
-	thread, err := t.tx.EmailsInThread(ctx, email.Thread)
+// putEmail saves an email with the number of this change, and updates the counts of
+// the mailboxes it is or was in. old is the zero record if the email is new.
+func (t *txn) putEmail(ctx context.Context, old, email EmailRecord) (Email, error) {
+	thread, err := t.tx.EmailsInThreads(ctx, []ThreadID{email.Thread})
 	if err != nil {
-		return err
+		return Email{}, err
 	}
 	thread = slices.DeleteFunc(thread, func(other EmailRecord) bool { return other.ID == email.ID })
 	for _, m := range t.mailboxes {
@@ -110,17 +110,27 @@ func (t *txn) putEmail(ctx context.Context, old, email EmailRecord) error {
 	}
 
 	email.Changed = t.next()
+	shown := len(old.Shown()) > 0
 	if email.Created == 0 {
 		email.Created = email.Changed
+		shown = true
 	}
-	return t.tx.PutEmail(ctx, email)
+	if shown != (len(email.Shown()) > 0) {
+		email.Toggled = email.Changed
+	}
+	return email.Email, t.tx.PutEmail(ctx, email)
 }
 
 // countThread returns what the emails of one thread add to a mailbox's counts.
 func countThread(id MailboxID, emails []EmailRecord) MailboxCounts {
 	var c MailboxCounts
 	for _, email := range emails {
-		if !slices.ContainsFunc(email.Placements, func(p Placement) bool { return p.Mailbox == id }) {
+		i := slices.IndexFunc(email.Placements, func(p Placement) bool { return p.Mailbox == id })
+		if i < 0 {
+			continue
+		}
+		if email.Placements[i].Deleted {
+			c.Deleted++
 			continue
 		}
 		c.Emails++
@@ -150,14 +160,14 @@ var errRepeated = errors.New("delivered before")
 // without a Message-ID is never taken for a repeat, because scripts send
 // identical ones on purpose.
 func (a *Account) Deliver(ctx context.Context, d Delivery) (Email, error) {
-	envelope := parseEnvelope(d.Message)
+	envelope, content := parse(d.Message)
 	raw := slices.Concat(d.Trace, d.Message)
-	email := a.newEmail(envelope, raw)
+	email := a.newEmail(envelope, content, raw)
 	if len(envelope.MessageID) > 0 {
 		email.DeliveryKey = hash(d.Sender, string(d.Message))
 	}
 	var repeated Email
-	added, err := a.add(ctx, email, raw, false, func(t *txn) (*MailboxRecord, error) {
+	added, err := a.add(ctx, email, raw, false, func(t *txn) ([]*MailboxRecord, error) {
 		if email.DeliveryKey != "" {
 			earlier, err := t.tx.EmailsByDeliveryKey(ctx, email.DeliveryKey)
 			if err != nil {
@@ -174,7 +184,7 @@ func (a *Account) Deliver(ctx context.Context, d Delivery) (Email, error) {
 		if i < 0 {
 			return nil, ErrNoMailbox
 		}
-		return t.mailboxes[i], nil
+		return t.mailboxes[i : i+1], nil
 	})
 	if errors.Is(err, errRepeated) {
 		return repeated, nil
@@ -185,33 +195,39 @@ func (a *Account) Deliver(ctx context.Context, d Delivery) (Email, error) {
 // NewEmail is a message that the user adds, such as a draft or a copy of a sent
 // one.
 type NewEmail struct {
-	Mailbox    MailboxID
+	Mailboxes  []MailboxID // at least one, and none twice
 	Message    []byte
 	ReceivedAt time.Time // zero for now
 	Keywords   []Keyword
 	Deleted    bool // IMAP's \Deleted
 }
 
-// Add files a message in a mailbox, exactly as it is. It returns ErrNoMailbox, or
+// Add files a message in mailboxes, exactly as it is. It returns ErrNoMailbox, or
 // ErrAccountFull if there is no room. Adding the same message again makes another
 // email.
 func (a *Account) Add(ctx context.Context, n NewEmail) (Email, error) {
-	email := a.newEmail(parseEnvelope(n.Message), n.Message)
+	envelope, content := parse(n.Message)
+	email := a.newEmail(envelope, content, n.Message)
 	email.Keywords = EmailUpdate{AddKeywords: n.Keywords}.keywords(nil)
 	if !n.ReceivedAt.IsZero() {
 		email.ReceivedAt = n.ReceivedAt.UTC().Truncate(time.Millisecond)
 	}
-	return a.add(ctx, email, n.Message, n.Deleted, func(t *txn) (*MailboxRecord, error) {
-		if m := t.mailbox(n.Mailbox); m != nil {
-			return m, nil
+	return a.add(ctx, email, n.Message, n.Deleted, func(t *txn) ([]*MailboxRecord, error) {
+		var targets []*MailboxRecord
+		for _, id := range n.Mailboxes {
+			m := t.mailbox(id)
+			if m == nil {
+				return nil, ErrNoMailbox
+			}
+			targets = append(targets, m)
 		}
-		return nil, ErrNoMailbox
+		return targets, nil
 	})
 }
 
 // newEmail returns the record of a raw message that arrives now. It is in no
 // mailbox yet.
-func (a *Account) newEmail(envelope Envelope, raw []byte) EmailRecord {
+func (a *Account) newEmail(envelope Envelope, content Content, raw []byte) EmailRecord {
 	return EmailRecord{
 		Email: Email{
 			ID:         EmailID(newID("m")),
@@ -219,15 +235,16 @@ func (a *Account) newEmail(envelope Envelope, raw []byte) EmailRecord {
 			Size:       int64(len(raw)),
 			ReceivedAt: a.now(),
 			Envelope:   envelope.limit(),
+			Content:    content,
 		},
 		ThreadKeys:    threadKeys(envelope),
-		ThreadSubject: threadSubject(envelope.Subject),
+		ThreadSubject: BaseSubject(envelope.Subject),
 	}
 }
 
-// add saves a new email in the mailbox that target returns, marked \Deleted or
+// add saves a new email in the mailboxes that target returns, marked \Deleted or
 // not. If target fails, nothing is saved.
-func (a *Account) add(ctx context.Context, base EmailRecord, raw []byte, deleted bool, target func(t *txn) (*MailboxRecord, error)) (Email, error) {
+func (a *Account) add(ctx context.Context, base EmailRecord, raw []byte, deleted bool, target func(t *txn) ([]*MailboxRecord, error)) (Email, error) {
 	// The raw message goes first, so that no email ever lacks one.
 	key := a.blobKey(base.Blob)
 	if err := a.blobs.Put(ctx, key, bytes.NewReader(raw), base.Size); err != nil {
@@ -235,7 +252,7 @@ func (a *Account) add(ctx context.Context, base EmailRecord, raw []byte, deleted
 	}
 	var result Email
 	err := a.write(ctx, func(t *txn) error {
-		m, err := target(t)
+		mailboxes, err := target(t)
 		if err != nil {
 			return err
 		}
@@ -247,16 +264,13 @@ func (a *Account) add(ctx context.Context, base EmailRecord, raw []byte, deleted
 			return err
 		}
 		t.account.UsedBytes += email.Size
-		placement := t.place(m)
-		placement.Deleted = deleted
-		email.Placements = []Placement{placement}
-		if err := t.putEmail(ctx, EmailRecord{}, email); err != nil {
-			return err
+		for _, m := range mailboxes {
+			placement := t.place(m)
+			placement.Deleted = deleted
+			email.Placements = append(email.Placements, placement)
 		}
-		// These are the numbers that putEmail has just given out.
-		email.Created, email.Changed = t.account.ModSeq, t.account.ModSeq
-		result = email.Email
-		return nil
+		result, err = t.putEmail(ctx, EmailRecord{}, email)
+		return err
 	})
 	if err != nil {
 		if errors.Is(err, errRepeated) || errors.Is(err, ErrAccountFull) || errors.Is(err, ErrNoMailbox) {
@@ -304,6 +318,12 @@ type EmailUpdate struct {
 	// even if it is also to be removed from there.
 	RemoveFrom []MailboxID
 	AddTo      []MailboxID
+	// SetMailboxes puts the email in exactly these mailboxes, instead of the two above.
+	SetMailboxes *[]MailboxID
+	// HideDeleted makes the update as a JMAP client sees it. It fails with ErrNoEmail
+	// if all placements are marked \Deleted, and with ErrLastMailbox instead of
+	// leaving no others. Adding the email to a mailbox clears the mark there.
+	HideDeleted bool
 	// SetDeleted sets or clears \Deleted in the mailboxes that the email is in
 	// after the change.
 	SetDeleted map[MailboxID]bool
@@ -345,7 +365,7 @@ func (a *Account) Update(ctx context.Context, updates []EmailUpdate) ([]Result, 
 // isRefusal reports whether an error is about one email, and not a sign that the
 // database has a problem.
 func isRefusal(err error) bool {
-	return errors.Is(err, ErrNoEmail) || errors.Is(err, ErrNoMailbox) || errors.Is(err, ErrChanged)
+	return errors.Is(err, ErrNoEmail) || errors.Is(err, ErrNoMailbox) || errors.Is(err, ErrChanged) || errors.Is(err, ErrLastMailbox)
 }
 
 // update writes nothing if it returns a refusal.
@@ -354,6 +374,9 @@ func (t *txn) update(ctx context.Context, u EmailUpdate) (Email, error) {
 	if err != nil {
 		return Email{}, err
 	}
+	if u.HideDeleted && len(old.Shown()) == 0 {
+		return Email{}, ErrNoEmail
+	}
 	if u.IfUnchangedSince != 0 && old.Changed > u.IfUnchangedSince {
 		return Email{}, ErrChanged
 	}
@@ -361,6 +384,12 @@ func (t *txn) update(ctx context.Context, u EmailUpdate) (Email, error) {
 		return p.Mailbox == u.IfPlaced.Mailbox && p.UID == u.IfPlaced.UID
 	}) {
 		return Email{}, ErrNoEmail
+	}
+	if u.SetMailboxes != nil {
+		u.AddTo, u.RemoveFrom = *u.SetMailboxes, nil
+		for _, p := range old.Placements {
+			u.RemoveFrom = append(u.RemoveFrom, p.Mailbox)
+		}
 	}
 	for _, id := range u.AddTo {
 		if t.mailbox(id) == nil {
@@ -383,6 +412,9 @@ func (t *txn) update(ctx context.Context, u EmailUpdate) (Email, error) {
 		}
 	}
 	for i, p := range email.Placements {
+		if u.HideDeleted && slices.Contains(u.AddTo, p.Mailbox) {
+			email.Placements[i].Deleted = false
+		}
 		if deleted, ok := u.SetDeleted[p.Mailbox]; ok {
 			email.Placements[i].Deleted = deleted
 		}
@@ -391,12 +423,13 @@ func (t *txn) update(ctx context.Context, u EmailUpdate) (Email, error) {
 	if slices.Equal(email.Keywords, old.Keywords) && slices.Equal(email.Placements, old.Placements) {
 		return old.Email, nil
 	}
+	if u.HideDeleted && len(email.Shown()) == 0 {
+		return Email{}, ErrLastMailbox
+	}
 	if len(email.Placements) == 0 {
 		return Email{}, t.destroy(ctx, old)
 	}
-	err = t.putEmail(ctx, old, email)
-	email.Changed = t.account.ModSeq // which putEmail has just given out
-	return email.Email, err
+	return t.putEmail(ctx, old, email)
 }
 
 // keywords returns the new keywords in a slice of its own.
@@ -438,7 +471,7 @@ func (t *txn) email(ctx context.Context, id EmailID) (EmailRecord, error) {
 // gone. CleanUp deletes the raw message later.
 func (t *txn) destroy(ctx context.Context, old EmailRecord) error {
 	t.account.UsedBytes -= old.Size
-	return t.putEmail(ctx, old, EmailRecord{
+	_, err := t.putEmail(ctx, old, EmailRecord{
 		Email: Email{
 			ID:         old.ID,
 			Blob:       old.Blob,
@@ -446,10 +479,42 @@ func (t *txn) destroy(ctx context.Context, old EmailRecord) error {
 			Size:       old.Size,
 			ReceivedAt: old.ReceivedAt,
 			Created:    old.Created,
+			Toggled:    old.Toggled,
 		},
 		DeliveryKey: old.DeliveryKey,
 		DestroyedAt: t.now,
 	})
+	return err
+}
+
+// Destroy destroys emails, whichever mailboxes they are in. It returns those that
+// didn't exist, or only marked \Deleted. If it returns an error, it may have destroyed some of them.
+func (a *Account) Destroy(ctx context.Context, ids []EmailID) (missing []EmailID, err error) {
+	for batch := range slices.Chunk(ids, updateBatch) {
+		var missingHere []EmailID
+		err := a.write(ctx, func(t *txn) error {
+			missingHere = nil
+			for _, id := range batch {
+				email, err := t.email(ctx, id)
+				if err != nil && !errors.Is(err, ErrNoEmail) {
+					return err
+				}
+				if len(email.Shown()) == 0 {
+					missingHere = append(missingHere, id)
+					continue
+				}
+				if err := t.destroy(ctx, email); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return missing, err
+		}
+		missing = append(missing, missingHere...)
+	}
+	return missing, nil
 }
 
 // Expunge takes the emails that are marked \Deleted in a mailbox out of it, if

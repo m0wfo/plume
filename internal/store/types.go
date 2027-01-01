@@ -3,7 +3,10 @@ package store
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"slices"
 	"time"
+
+	"github.com/m0wfo/plume/internal/message"
 )
 
 type (
@@ -67,9 +70,10 @@ const (
 	Trash   Role = "trash"
 )
 
-// MailboxCounts counts a mailbox's emails and threads. Drafts are never unread,
-// and a thread is unread if the mailbox has an unread email of it.
-type MailboxCounts struct{ Emails, UnreadEmails, Threads, UnreadThreads int64 }
+// MailboxCounts counts a mailbox's emails and threads as JMAP sees them: without
+// those that are marked \Deleted there, which Deleted counts. Drafts are never
+// unread, and a thread is unread if the mailbox has an unread email of it.
+type MailboxCounts struct{ Emails, UnreadEmails, Threads, UnreadThreads, Deleted int64 }
 
 func (c MailboxCounts) plus(d MailboxCounts, sign int64) MailboxCounts {
 	return MailboxCounts{
@@ -77,6 +81,7 @@ func (c MailboxCounts) plus(d MailboxCounts, sign int64) MailboxCounts {
 		UnreadEmails:  c.UnreadEmails + sign*d.UnreadEmails,
 		Threads:       c.Threads + sign*d.Threads,
 		UnreadThreads: c.UnreadThreads + sign*d.UnreadThreads,
+		Deleted:       c.Deleted + sign*d.Deleted,
 	}
 }
 
@@ -99,8 +104,22 @@ type Email struct {
 	Placements []Placement // never empty
 	Keywords   []Keyword   // sorted
 	Envelope   Envelope
+	Content    Content
 
 	Created, Changed ModSeq
+	// Toggled is the last change that hid the email from JMAP or showed it again. It
+	// is 0 if that never happened.
+	Toggled ModSeq
+}
+
+// Shown returns the placements that JMAP clients see. To them, an email is not in
+// a mailbox where it is marked \Deleted, and doesn't exist if it is in no other.
+func (e Email) Shown() []Placement {
+	deleted := func(p Placement) bool { return p.Deleted }
+	if !slices.ContainsFunc(e.Placements, deleted) {
+		return e.Placements
+	}
+	return slices.DeleteFunc(slices.Clone(e.Placements), deleted)
 }
 
 // Envelope has the parsed header fields of an email.
@@ -115,7 +134,16 @@ type Envelope struct {
 	TooLarge bool
 }
 
-type Address struct{ Name, Email string }
+type Address = message.Address
+
+// Content says what is in a message, for lists.
+type Content struct {
+	Preview       string // the beginning of the text
+	HasAttachment bool
+	// Parser is 0 if the email was stored before plume kept these. They can still be
+	// read from the raw message.
+	Parser int
+}
 
 // IndexEntry is what an IMAP session has to know about every email in a mailbox.
 type IndexEntry struct {
@@ -134,6 +162,9 @@ type State struct {
 	// restored from a backup.
 	History string
 	ModSeq  ModSeq
+	// Base is set if this is a state partway through a list of changes. It is where
+	// the list began, and tells what is new to the client.
+	Base ModSeq
 }
 
 // newID returns a prefix for the type of object, then a lower-case ULID.

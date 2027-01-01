@@ -27,12 +27,17 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// killDatabaseVariable says where a database is that no other test uses. A killed
+// process leaves its transaction open for 30 seconds, and until then DocumentDB
+// finishes no new index, which every other test needs to start.
+const killDatabaseVariable = "PLUME_TEST_KILL_DATABASE_URI"
+
 // runWorker delivers and changes mail until something fails or it is killed. It
 // prints the name and ID of each email once the store says that it is saved.
 func runWorker(worker string) error {
 	ctx := context.Background()
 	prefix, name, _ := strings.Cut(worker, "/")
-	backend, _, err := testservers.Dial(ctx, prefix)
+	backend, _, err := testservers.Dial(ctx, os.Getenv(killDatabaseVariable), prefix)
 	if err != nil {
 		return err
 	}
@@ -45,6 +50,10 @@ func runWorker(worker string) error {
 	if err != nil {
 		return err
 	}
+	folders, _, err := a.Mailboxes(ctx)
+	if err != nil {
+		return err
+	}
 	for i := 0; ; i++ {
 		message := fmt.Sprintf("%s.%d", name, i)
 		email, err := a.Deliver(ctx, workerDelivery(message))
@@ -52,6 +61,16 @@ func runWorker(worker string) error {
 			return err
 		}
 		fmt.Println(message, email.ID)
+		// Save and replace a draft, as a JMAP client does.
+		draft, err := a.Add(ctx, store.NewEmail{
+			Mailboxes: []store.MailboxID{folders[1].ID, folders[2].ID}, Message: []byte("Subject: draft\r\n\r\n"), Keywords: []store.Keyword{store.Draft},
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := a.Destroy(ctx, []store.EmailID{draft.ID}); err != nil {
+			return err
+		}
 		// Change it in a way that also changes the counts.
 		_, err = a.Update(ctx, []store.EmailUpdate{{ID: email.ID, AddKeywords: []store.Keyword{store.Seen}}})
 		if err != nil {
@@ -68,8 +87,9 @@ func workerDelivery(message string) store.Delivery {
 // they happen to be, and checks that the account is still right.
 func TestKilledProcesses(t *testing.T) {
 	t.Parallel()
-	prefix := testservers.Prefix(t, testservers.DatabaseURI(t))
-	backend := testservers.Connect(t, prefix)
+	databaseURI := testservers.Variable(t, killDatabaseVariable)
+	prefix := testservers.Prefix(t, databaseURI)
+	backend := testservers.Connect(t, databaseURI, prefix)
 	clock := newClock()
 	st, a := openAt(t, backend, 1<<30, clock)
 	inbox := mailboxes(t, a)[0].ID
@@ -179,6 +199,18 @@ func TestKilledProcesses(t *testing.T) {
 		t.Errorf("counts = %+v, want %+v", c, want)
 	}
 
+	// Each killed process can leave one draft, which is in both of its folders.
+	left, right := index(t, a, mailboxes(t, a)[1].ID), index(t, a, mailboxes(t, a)[2].ID)
+	sameEmail := func(a, b store.IndexEntry) bool { return a.ID == b.ID }
+	if !slices.EqualFunc(left, right, sameEmail) || len(left) > rounds*perRound {
+		t.Errorf("drafts are in one folder: %v\nand in the other: %v", left, right)
+	}
+	for _, m := range mailboxes(t, a)[1:3] {
+		if m.Counts.Emails != int64(len(left)) {
+			t.Errorf("counts of %s = %+v, want %d emails", m.Name, m.Counts, len(left))
+		}
+	}
+
 	// Senders that got no answer send the message again.
 	repeats := 0
 	for message, id := range saved {
@@ -205,11 +237,15 @@ func TestKilledProcesses(t *testing.T) {
 	}
 	before := count()
 	clock.advance(25 * time.Hour)
+	if err := st.CleanUp(t.Context()); err != nil { // the destroyed drafts
+		t.Fatal(err)
+	}
+	before = min(before, count())
 	if err := st.DeleteUnusedBlobs(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if after := count(); after != len(entries) {
-		t.Errorf("%d raw messages for %d emails", after, len(entries))
+	if after, want := count(), len(entries)+len(left); after != want {
+		t.Errorf("%d raw messages for %d emails", after, want)
 	} else {
 		t.Logf("the crashes left %d raw messages behind", before-after)
 	}

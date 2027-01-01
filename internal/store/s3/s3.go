@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -16,6 +17,7 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/m0wfo/plume/internal/store"
 )
@@ -99,7 +101,9 @@ func (b *Bucket) Get(ctx context.Context, key string, offset, length int64) (io.
 		input.Range = aws.String(fmt.Sprintf("bytes=%d-", offset))
 	}
 	output, err := b.client.GetObject(ctx, input)
-	if err != nil {
+	if missing := (*types.NoSuchKey)(nil); errors.As(err, &missing) {
+		return nil, store.ErrNoBlob
+	} else if err != nil {
 		return nil, err
 	}
 	return output.Body, nil

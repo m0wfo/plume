@@ -69,8 +69,12 @@ type MetaReader interface {
 	Emails(ctx context.Context, ids []EmailID) ([]EmailRecord, error)
 	// Index returns the emails in a mailbox, in UID order.
 	Index(ctx context.Context, id MailboxID) ([]IndexEntry, error)
-	// EmailsInThread leaves out destroyed emails.
-	EmailsInThread(ctx context.Context, id ThreadID) ([]EmailRecord, error)
+	// List returns the emails in a mailbox, or all of them if the ID is empty, in any
+	// order. It leaves out destroyed emails, and the envelopes and previews.
+	List(ctx context.Context, id MailboxID) ([]Email, error)
+	// EmailsInThreads returns the emails of some threads, in any order. It leaves out
+	// destroyed emails.
+	EmailsInThreads(ctx context.Context, ids []ThreadID) ([]EmailRecord, error)
 	// EmailsByThreadKey returns the emails with any of the keys.
 	EmailsByThreadKey(ctx context.Context, keys []string) ([]EmailRecord, error)
 	// EmailsByDeliveryKey includes destroyed emails.
@@ -121,10 +125,11 @@ type EmailRecord struct {
 	DestroyedAt   time.Time // zero if it exists
 }
 
-// BlobStore keeps raw messages. Blobs never change.
+// BlobStore keeps raw messages and uploads. Blobs never change.
 type BlobStore interface {
 	Put(ctx context.Context, key string, r io.Reader, size int64) error
-	// Get reads length bytes from offset, or to the end if length is -1.
+	// Get reads length bytes from offset, or to the end if length is -1. It returns
+	// ErrNoBlob if there is no such blob.
 	Get(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 	// Delete succeeds if there is no such blob.
 	Delete(ctx context.Context, key string) error
