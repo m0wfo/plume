@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/m0wfo/plume/internal/store"
+	"github.com/m0wfo/plume/internal/testservers"
 )
 
 const workerVariable = "PLUME_TEST_WORKER"
@@ -31,7 +32,7 @@ func TestMain(m *testing.M) {
 func runWorker(worker string) error {
 	ctx := context.Background()
 	prefix, name, _ := strings.Cut(worker, "/")
-	backend, _, err := dial(ctx, prefix)
+	backend, _, err := testservers.Dial(ctx, prefix)
 	if err != nil {
 		return err
 	}
@@ -67,8 +68,8 @@ func workerDelivery(message string) store.Delivery {
 // they happen to be, and checks that the account is still right.
 func TestKilledProcesses(t *testing.T) {
 	t.Parallel()
-	prefix := newPrefix(t)
-	backend := connect(t, prefix)
+	prefix := testservers.Prefix(t, testservers.DatabaseURI(t))
+	backend := testservers.Connect(t, prefix)
 	clock := newClock()
 	st, a := openAt(t, backend, 1<<30, clock)
 	inbox := mailboxes(t, a)[0].ID

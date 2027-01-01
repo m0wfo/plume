@@ -1,21 +1,19 @@
-package mongodb
+package mongodb_test
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
-	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/m0wfo/plume/internal/store"
+	"github.com/m0wfo/plume/internal/store/mongodb"
+	"github.com/m0wfo/plume/internal/testservers"
 )
 
 // faultyConn closes instead of returning the next answer if lose is above 0. By
@@ -44,10 +42,7 @@ func (d faultyDialer) DialContext(ctx context.Context, network, address string) 
 // TestLostCommitReply checks that a change is never made twice if the connection
 // breaks after the server has committed it.
 func TestLostCommitReply(t *testing.T) {
-	uri := os.Getenv("PLUME_TEST_DATABASE_URI")
-	if uri == "" {
-		t.Skip("PLUME_TEST_DATABASE_URI is not set")
-	}
+	uri := testservers.DatabaseURI(t)
 	ctx := t.Context()
 	var commits, armed, lose atomic.Int32
 	opts := options.Client().ApplyURI(uri).SetDialer(faultyDialer{&lose}).SetMonitor(&event.CommandMonitor{
@@ -63,20 +58,11 @@ func TestLostCommitReply(t *testing.T) {
 	})
 	// Background checks would use up the fault.
 	opts.SetHeartbeatInterval(time.Hour).SetServerMonitoringMode("poll")
-	prefix := fmt.Sprintf("plumetest%d", time.Now().UnixNano())
-	client, err := connect(ctx, opts, prefix)
+	client, err := mongodb.ConnectWith(ctx, opts, testservers.Prefix(t, uri))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		names, _ := client.client.ListDatabaseNames(context.Background(), bson.D{})
-		for _, name := range names {
-			if strings.HasPrefix(name, prefix) {
-				client.client.Database(name).Drop(context.Background())
-			}
-		}
-		client.Close(context.Background())
-	})
+	t.Cleanup(func() { client.Close(context.Background()) })
 	db, err := client.Meta().Open(ctx, "a1")
 	if err != nil {
 		t.Fatal(err)

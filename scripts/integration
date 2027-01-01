@@ -1,0 +1,34 @@
+#!/bin/sh
+# Starts the servers in compose.yaml and runs all tests, or only what you name:
+#
+#   scripts/integration -run TestSyncWithMbsync .
+#
+# The servers keep running, so that the next run starts sooner. To stop them, use
+# "docker compose down".
+set -eu
+cd "$(dirname "$0")/.."
+
+docker compose up --detach --wait
+
+export PLUME_TEST_DATABASE_URI='mongodb://plume:Test-only-1@127.0.0.1:10260/?tls=true&tlsInsecure=true&directConnection=true'
+export PLUME_TEST_S3_ENDPOINT=http://127.0.0.1:7070 PLUME_TEST_S3_BUCKET=plume
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testsecret
+# A database of its own for the test that kills it, because other tests run at the
+# same time.
+export PLUME_TEST_CRASH_DATABASE_URI='mongodb://plume:Test-only-1@127.0.0.1:10261/?tls=true&tlsInsecure=true&directConnection=true'
+# This kills the processes that Postgres has started. Postgres then stops whatever
+# else is going on, and recovers from its log, as after a power cut.
+export PLUME_TEST_CRASH_COMMAND='docker compose exec -T --user root documentdb-crash bash -c "
+  killed=0
+  for dir in /proc/[0-9]*; do
+    if grep -q ^postgres: \$dir/cmdline 2>/dev/null; then
+      kill -KILL \${dir#/proc/} 2>/dev/null && killed=\$((killed + 1))
+    fi
+  done
+  echo killed \$killed processes
+  test \$killed -gt 0"'
+# Fail instead of skipping a test that lacks something.
+export PLUME_TEST_REQUIRE_ALL=1
+
+[ $# -gt 0 ] || set -- ./...
+exec go test -race "$@"

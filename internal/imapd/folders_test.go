@@ -14,6 +14,9 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+
+	"github.com/m0wfo/plume/internal/store"
+	"github.com/m0wfo/plume/internal/testservers"
 )
 
 func wantCode(t *testing.T, what string, err error, code imap.ResponseCode) {
@@ -93,8 +96,10 @@ func list(t *testing.T, c *imapclient.Client, ref, pattern string, options *imap
 	return strings.Join(names, " ")
 }
 
-func TestFolders(t *testing.T) {
-	s := start(t, 1<<20)
+func TestFolders(t *testing.T) { testservers.Each(t, testFolders) }
+
+func testFolders(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	c := s.open(t, alice, nil)
 	if got := list(t, c, "", "*", nil); got != "Archive Drafts INBOX Junk Sent Trash" {
 		t.Errorf("a new account has %s", got)
@@ -165,8 +170,10 @@ func TestFolders(t *testing.T) {
 	}
 }
 
-func TestList(t *testing.T) {
-	s := start(t, 1<<20)
+func TestList(t *testing.T) { testservers.Each(t, testList) }
+
+func testList(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	c := s.open(t, alice, nil)
 	for _, name := range []string{"Archive", "Drafts", "Junk", "Sent"} {
 		check(t, c.Delete(name).Wait())
@@ -219,8 +226,10 @@ func TestList(t *testing.T) {
 	}
 }
 
-func TestSpecialUse(t *testing.T) {
-	s := start(t, 1<<20)
+func TestSpecialUse(t *testing.T) { testservers.Each(t, testSpecialUse) }
+
+func testSpecialUse(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	c := s.open(t, alice, nil)
 	use := func(attrs ...imap.MailboxAttr) *imap.CreateOptions { return &imap.CreateOptions{SpecialUse: attrs} }
 	wantCode(t, "a second Sent folder", c.Create("Sent Items", use(imap.MailboxAttrSent)).Wait(), "USEATTR")
@@ -235,8 +244,10 @@ func TestSpecialUse(t *testing.T) {
 	}
 }
 
-func TestRenameInbox(t *testing.T) {
-	s := start(t, 1<<20)
+func TestRenameInbox(t *testing.T) { testservers.Each(t, testRenameInbox) }
+
+func testRenameInbox(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	c := s.open(t, alice, nil)
 	check(t, c.Create("INBOX/Later", nil).Wait())
 	add(t, c, "INBOX", "a", imap.FlagSeen)
@@ -251,8 +262,10 @@ func TestRenameInbox(t *testing.T) {
 	wantContents(t, c, "INBOX", "3 Hello")
 }
 
-func TestAppend(t *testing.T) {
-	s := start(t, 6000)
+func TestAppend(t *testing.T) { testservers.Each(t, testAppend) }
+
+func testAppend(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 6000)
 	c := s.open(t, alice, nil)
 	validity := selectFolder(t, c, "Sent").UIDValidity
 
@@ -296,8 +309,10 @@ func TestAppend(t *testing.T) {
 }
 
 // If the connection breaks during APPEND, the part that arrived isn't a message.
-func TestInterruptedAppend(t *testing.T) {
-	s := start(t, 1<<20)
+func TestInterruptedAppend(t *testing.T) { testservers.Each(t, testInterruptedAppend) }
+
+func testInterruptedAppend(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	conn, err := net.Dial("tcp", s.imapAddr)
 	check(t, err)
 	fmt.Fprintf(conn, "a LOGIN %s secret\r\nb APPEND INBOX {500+}\r\nSubject: half", alice)
@@ -309,8 +324,10 @@ func TestInterruptedAppend(t *testing.T) {
 	}
 }
 
-func TestCopyAndMove(t *testing.T) {
-	s := start(t, 1<<20)
+func TestCopyAndMove(t *testing.T) { testservers.Each(t, testCopyAndMove) }
+
+func testCopyAndMove(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	var log bytes.Buffer // the client sorts the UIDs, so look at the response itself
 	c := s.open(t, alice, &imapclient.Options{DebugWriter: &log})
 	for _, subject := range []string{"a", "b", "c", "d"} {
@@ -371,8 +388,10 @@ func TestCopyAndMove(t *testing.T) {
 }
 
 // A client may not know yet that a message has been moved away, or even back.
-func TestMovedElsewhere(t *testing.T) {
-	s := start(t, 1<<20)
+func TestMovedElsewhere(t *testing.T) { testservers.Each(t, testMovedElsewhere) }
+
+func testMovedElsewhere(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	a := s.open(t, alice, nil)
 	add(t, a, "INBOX", "x")
 	b := s.open(t, alice, nil)
@@ -400,8 +419,10 @@ func TestMovedElsewhere(t *testing.T) {
 	wantContents(t, a, "Trash", "")
 }
 
-func TestSelectedFolderDeleted(t *testing.T) {
-	s := start(t, 1<<20)
+func TestSelectedFolderDeleted(t *testing.T) { testservers.Each(t, testSelectedFolderDeleted) }
+
+func testSelectedFolderDeleted(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	a := s.open(t, alice, nil)
 	check(t, a.Create("Work", nil).Wait())
 	add(t, a, "Work", "x")
@@ -422,8 +443,10 @@ func TestSelectedFolderDeleted(t *testing.T) {
 	wantContents(t, b, "INBOX", "")
 }
 
-func TestCapabilities(t *testing.T) {
-	c := start(t, 1<<20).open(t, alice, nil)
+func TestCapabilities(t *testing.T) { testservers.Each(t, testCapabilities) }
+
+func testCapabilities(t *testing.T, backend store.Backend) {
+	c := start(t, backend, 1<<20).open(t, alice, nil)
 	caps, err := c.Capability().Wait()
 	check(t, err)
 	for _, want := range []imap.Cap{imap.CapMove, imap.CapUIDPlus, imap.CapSpecialUse, imap.CapListExtended, imap.CapAppendLimit} {

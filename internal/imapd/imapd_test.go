@@ -22,7 +22,7 @@ import (
 	"github.com/m0wfo/plume/internal/imapd"
 	"github.com/m0wfo/plume/internal/smtpd"
 	"github.com/m0wfo/plume/internal/store"
-	"github.com/m0wfo/plume/internal/store/memory"
+	"github.com/m0wfo/plume/internal/testservers"
 )
 
 const (
@@ -53,9 +53,9 @@ func (a authenticator) Check(ctx context.Context, address, password string, _ ne
 
 // start runs both servers with accounts for Alice and Bob, whose password is
 // "secret".
-func start(t *testing.T, quota int64) servers {
+func start(t *testing.T, backend store.Backend, quota int64) servers {
 	t.Helper()
-	return startWith(t, quota, func(password string) (time.Time, error) {
+	return startWith(t, backend, quota, func(password string) (time.Time, error) {
 		if password != "secret" {
 			return time.Time{}, auth.ErrRefused
 		}
@@ -63,10 +63,10 @@ func start(t *testing.T, quota int64) servers {
 	})
 }
 
-func startWith(t *testing.T, quota int64, check authFunc) servers {
+func startWith(t *testing.T, backend store.Backend, quota int64, check authFunc) servers {
 	t.Helper()
 	log := slog.New(slog.DiscardHandler)
-	st := store.New(memory.New(), quota)
+	st := store.New(backend, quota)
 	for _, address := range []string{alice, bob} {
 		if _, err := st.AddAccount(t.Context(), address, store.Login{}); err != nil {
 			t.Fatal(err)
@@ -152,8 +152,10 @@ func wantSMTPCode(t *testing.T, err error, code int) {
 	}
 }
 
-func TestReceiveAndRead(t *testing.T) {
-	s := start(t, 1<<20)
+func TestReceiveAndRead(t *testing.T) { testservers.Each(t, testReceiveAndRead) }
+
+func testReceiveAndRead(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	s.send(t, hello, "Alice@Example.com")
 
 	c := s.open(t, alice, nil)
@@ -181,8 +183,10 @@ func TestReceiveAndRead(t *testing.T) {
 	}
 }
 
-func TestSMTPRefusals(t *testing.T) {
-	s := start(t, 1000)
+func TestSMTPRefusals(t *testing.T) { testservers.Each(t, testSMTPRefusals) }
+
+func testSMTPRefusals(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1000)
 	wantSMTPCode(t, s.trySend(hello, "someone@elsewhere.example"), 550)
 	wantSMTPCode(t, s.trySend(hello+strings.Repeat("x\r\n", 1000), alice), 552)
 
@@ -205,8 +209,10 @@ func TestSMTPRefusals(t *testing.T) {
 	}
 }
 
-func TestLoginFailure(t *testing.T) {
-	s := startWith(t, 1<<20, func(password string) (time.Time, error) {
+func TestLoginFailure(t *testing.T) { testservers.Each(t, testLoginFailure) }
+
+func testLoginFailure(t *testing.T, backend store.Backend) {
+	s := startWith(t, backend, 1<<20, func(password string) (time.Time, error) {
 		if password == "wrong" {
 			return time.Time{}, auth.ErrRefused
 		}
@@ -237,9 +243,13 @@ func TestLoginFailure(t *testing.T) {
 // A connection that stays open, even in IDLE, must end when its password stops
 // working.
 func TestDisconnectedWhenPasswordStopsWorking(t *testing.T) {
+	testservers.Each(t, testDisconnectedWhenPasswordStopsWorking)
+}
+
+func testDisconnectedWhenPasswordStopsWorking(t *testing.T, backend store.Backend) {
 	for _, reason := range []error{auth.ErrRefused, auth.ErrUnavailable} {
 		var checks atomic.Int32
-		s := startWith(t, 1<<20, func(string) (time.Time, error) {
+		s := startWith(t, backend, 1<<20, func(string) (time.Time, error) {
 			if checks.Add(1) == 4 {
 				return time.Time{}, reason
 			}
@@ -263,7 +273,11 @@ func TestDisconnectedWhenPasswordStopsWorking(t *testing.T) {
 // While one client deletes a message, another must keep its sequence numbers
 // until the server has told it about the deletion.
 func TestExpungeSeenByAnotherClient(t *testing.T) {
-	s := start(t, 1<<20)
+	testservers.Each(t, testExpungeSeenByAnotherClient)
+}
+
+func testExpungeSeenByAnotherClient(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	for range 3 {
 		s.send(t, hello, alice)
 	}
@@ -300,8 +314,10 @@ func TestExpungeSeenByAnotherClient(t *testing.T) {
 	}
 }
 
-func TestIdleReportsNewMail(t *testing.T) {
-	s := start(t, 1<<20)
+func TestIdleReportsNewMail(t *testing.T) { testservers.Each(t, testIdleReportsNewMail) }
+
+func testIdleReportsNewMail(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	exists := make(chan uint32, 1)
 	c := s.open(t, alice, &imapclient.Options{UnilateralDataHandler: &imapclient.UnilateralDataHandler{
 		Mailbox: func(data *imapclient.UnilateralDataMailbox) {
@@ -331,8 +347,10 @@ func TestIdleReportsNewMail(t *testing.T) {
 	}
 }
 
-func TestExamineIsReadOnly(t *testing.T) {
-	s := start(t, 1<<20)
+func TestExamineIsReadOnly(t *testing.T) { testservers.Each(t, testExamineIsReadOnly) }
+
+func testExamineIsReadOnly(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	s.send(t, hello, alice)
 	c := s.open(t, alice, nil)
 	if _, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
@@ -351,8 +369,10 @@ func TestExamineIsReadOnly(t *testing.T) {
 	}
 }
 
-func TestSearch(t *testing.T) {
-	s := start(t, 1<<20)
+func TestSearch(t *testing.T) { testservers.Each(t, testSearch) }
+
+func testSearch(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	s.send(t, hello, alice)
 	s.send(t, "Subject: =?utf-8?q?Caf=C3=A9?=\r\nContent-Type: text/plain; charset=utf-8\r\n"+
 		"Content-Transfer-Encoding: quoted-printable\r\n\r\nCr=C3=A8me br=C3=BBl=C3=A9e\r\n", alice)
@@ -391,8 +411,10 @@ func TestSearch(t *testing.T) {
 	}
 }
 
-func TestFlags(t *testing.T) {
-	s := start(t, 1<<20)
+func TestFlags(t *testing.T) { testservers.Each(t, testFlags) }
+
+func testFlags(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	s.send(t, hello, alice)
 	c := s.open(t, alice, nil)
 	for _, tt := range []struct {
@@ -424,7 +446,11 @@ func TestFlags(t *testing.T) {
 
 // A client may ask for a message that another one has just deleted.
 func TestFetchAfterExpungeElsewhere(t *testing.T) {
-	s := start(t, 1<<20)
+	testservers.Each(t, testFetchAfterExpungeElsewhere)
+}
+
+func testFetchAfterExpungeElsewhere(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
 	s.send(t, hello, alice)
 	a, b := s.open(t, alice, nil), s.open(t, alice, nil)
 	options := &imap.FetchOptions{
