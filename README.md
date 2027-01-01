@@ -147,6 +147,8 @@ The username is the email address and the password is an app password. plume ask
   error, not "wrong password". Mail still arrives.
 - Each network address can try 20 different wrong passwords in 5 minutes. After that, new ones get the temporary error.
 - JMAP takes the same address and app password with HTTP Basic authentication. It also takes an app password alone as a `Bearer` token.
+- A webmail app can also send the access token it got when the user signed in at oidc-lite. Add the app there as a client of its own, and
+  choose plume under **Access to mail**. This needs [oidc-lite#15](https://github.com/m0wfo/oidc-lite/pull/15).
 - App passwords are held only in memory, and never logged.
 
 ## TLS
