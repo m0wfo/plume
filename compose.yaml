@@ -18,6 +18,10 @@ services:
     <<: *documentdb
     ports: ["127.0.0.1:10261:10260"]
 
+  documentdb-kill: # a test kills processes that use this one
+    <<: *documentdb
+    ports: ["127.0.0.1:10262:10260"]
+
   s3:
     image: versity/versitygw:v1.12.0
     ports: ["127.0.0.1:7070:7070"]

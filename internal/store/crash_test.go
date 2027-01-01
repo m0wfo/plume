@@ -27,12 +27,17 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// killDatabaseVariable says where a database is that no other test uses. A killed
+// process leaves its transaction open for 30 seconds, and until then DocumentDB
+// finishes no new index, which every other test needs to start.
+const killDatabaseVariable = "PLUME_TEST_KILL_DATABASE_URI"
+
 // runWorker delivers and changes mail until something fails or it is killed. It
 // prints the name and ID of each email once the store says that it is saved.
 func runWorker(worker string) error {
 	ctx := context.Background()
 	prefix, name, _ := strings.Cut(worker, "/")
-	backend, _, err := testservers.Dial(ctx, prefix)
+	backend, _, err := testservers.Dial(ctx, os.Getenv(killDatabaseVariable), prefix)
 	if err != nil {
 		return err
 	}
@@ -82,8 +87,9 @@ func workerDelivery(message string) store.Delivery {
 // they happen to be, and checks that the account is still right.
 func TestKilledProcesses(t *testing.T) {
 	t.Parallel()
-	prefix := testservers.Prefix(t, testservers.DatabaseURI(t))
-	backend := testservers.Connect(t, prefix)
+	databaseURI := testservers.Variable(t, killDatabaseVariable)
+	prefix := testservers.Prefix(t, databaseURI)
+	backend := testservers.Connect(t, databaseURI, prefix)
 	clock := newClock()
 	st, a := openAt(t, backend, 1<<30, clock)
 	inbox := mailboxes(t, a)[0].ID

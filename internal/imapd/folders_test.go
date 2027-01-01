@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -324,11 +325,30 @@ func testInterruptedAppend(t *testing.T, backend store.Backend) {
 	}
 }
 
+// lockedBuffer is a buffer for the client's log, which it writes from two
+// goroutines: one for commands and one for responses.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestCopyAndMove(t *testing.T) { testservers.Each(t, testCopyAndMove) }
 
 func testCopyAndMove(t *testing.T, backend store.Backend) {
 	s := start(t, backend, 1<<20)
-	var log bytes.Buffer // the client sorts the UIDs, so look at the response itself
+	var log lockedBuffer // the client sorts the UIDs, so look at the response itself
 	c := s.open(t, alice, &imapclient.Options{DebugWriter: &log})
 	for _, subject := range []string{"a", "b", "c", "d"} {
 		add(t, c, "INBOX", subject)
