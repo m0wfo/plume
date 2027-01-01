@@ -1,5 +1,5 @@
 // Plume is a small mail server. It receives mail over SMTP and serves it over
-// IMAP. It keeps mail in a database and an object store, or in memory.
+// IMAP and JMAP. It keeps mail in a database and an object store, or in memory.
 package main
 
 import (
@@ -18,6 +18,7 @@ import (
 
 	"github.com/m0wfo/plume/internal/auth"
 	"github.com/m0wfo/plume/internal/imapd"
+	"github.com/m0wfo/plume/internal/jmapd"
 	"github.com/m0wfo/plume/internal/smtpd"
 	"github.com/m0wfo/plume/internal/store"
 	"github.com/m0wfo/plume/internal/store/memory"
@@ -35,6 +36,8 @@ type config struct {
 	SMTPAddr  string `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
 	IMAPAddr  string `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. It must be on this machine unless --imap-proxy is set."`
 	IMAPProxy string `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
+	JMAPAddr  string `name:"jmap-addr" env:"PLUME_JMAP_ADDR" default:"127.0.0.1:8080" help:"Address to serve JMAP on. It must be on this machine unless --jmap-proxy is set."`
+	JMAPProxy string `name:"jmap-proxy" env:"PLUME_JMAP_PROXY" enum:"none,plain,proxy-protocol,x-forwarded-for" default:"none" help:"What handles TLS in front of JMAP: none, plain, proxy-protocol, or x-forwarded-for (a proxy that adds the client's address to that header)."`
 	Hostname  string `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
 	// ClientSecret and DatabaseURI are not flags, because other users on the machine
 	// can see those.
@@ -51,7 +54,7 @@ func main() {
 	var cfg config
 	kctx := kong.Parse(&cfg,
 		kong.Name("plume"),
-		kong.Description("Receives mail over SMTP and serves it over IMAP. Without a database and a bucket, everything is lost when it stops."),
+		kong.Description("Receives mail over SMTP and serves it over IMAP and JMAP. Without a database and a bucket, everything is lost when it stops."),
 	)
 	cfg.ClientSecret = os.Getenv(clientSecretVariable)
 	cfg.DatabaseURI = os.Getenv(databaseURIVariable)
@@ -100,19 +103,31 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		return err
 	}
 	defer smtpListener.Close()
-	imapListener, err := listenIMAP(cfg.IMAPAddr, cfg.IMAPProxy)
+	imapListener, err := listenBehindProxy(cfg.IMAPAddr, cfg.IMAPProxy, "--imap-proxy")
 	if err != nil {
 		return err
 	}
 	defer imapListener.Close()
+	jmapListener, err := listenBehindProxy(cfg.JMAPAddr, cfg.JMAPProxy, "--jmap-proxy")
+	if err != nil {
+		return err
+	}
+	defer jmapListener.Close()
 
 	smtpServer := smtpd.New(st, cfg.Hostname, cfg.MaxMessageBytes, log)
 	imapServer := imapd.New(st, checker, cfg.MaxMessageBytes, log)
 
-	failed := make(chan error, 2)
+	jmapServer := jmapd.New(st, checker, jmapd.Options{
+		MaxMessageBytes: cfg.MaxMessageBytes,
+		HTTPS:           cfg.JMAPProxy != "none",
+		ForwardedFor:    cfg.JMAPProxy == "x-forwarded-for",
+	}, log)
+
+	failed := make(chan error, 3)
 	go func() { failed <- smtpServer.Serve(smtpListener) }()
 	go func() { failed <- imapServer.Serve(imapListener) }()
-	log.Info("plume started", "smtp", smtpListener.Addr(), "imap", imapListener.Addr(), "users", len(file.Users))
+	go func() { failed <- jmapServer.Serve(jmapListener) }()
+	log.Info("plume started", "smtp", smtpListener.Addr(), "imap", imapListener.Addr(), "jmap", jmapListener.Addr(), "users", len(file.Users))
 	go cleanUp(ctx, st, log)
 
 	select {
@@ -121,11 +136,15 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		log.Info("shutting down")
 	}
 
-	// Let messages that are being received finish.
+	// Let messages that are being received finish, and JMAP requests.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if shutdownErr := smtpServer.Shutdown(shutdownCtx); errors.Is(shutdownErr, context.DeadlineExceeded) {
 		log.Warn("closed SMTP connections that were still open")
+	}
+	if shutdownErr := jmapServer.Shutdown(shutdownCtx); shutdownErr != nil {
+		log.Warn("closed JMAP connections that were still open")
+		jmapServer.Close()
 	}
 	imapServer.Close()
 	return err
@@ -155,22 +174,22 @@ func openBackend(ctx context.Context, cfg config, log *slog.Logger) (store.Backe
 	}, nil
 }
 
-// listenIMAP listens where only this machine or a proxy that handles TLS can
-// connect.
-func listenIMAP(addr, proxy string) (net.Listener, error) {
+// listenBehindProxy listens where only this machine or a proxy that handles TLS
+// can connect. Flag is the option that says which proxy there is.
+func listenBehindProxy(addr, proxy, flag string) (net.Listener, error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	switch proxy {
-	case "plain":
+	case "plain", "x-forwarded-for":
 	case "proxy-protocol":
 		// Connections without the header are refused.
 		return &proxyproto.Listener{Listener: l}, nil
 	default:
 		if tcp, ok := l.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
 			l.Close()
-			return nil, fmt.Errorf("refusing to serve IMAP on %s, because plume has no TLS and app passwords would cross the network in the clear: if a proxy handles TLS, set --imap-proxy", addr)
+			return nil, fmt.Errorf("refusing to listen on %s, because plume has no TLS and app passwords would cross the network in the clear: if a proxy handles TLS, set %s", addr, flag)
 		}
 	}
 	return l, nil

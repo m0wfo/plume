@@ -56,6 +56,7 @@ type countsDoc struct {
 	UnreadEmails  int64 `bson:"unreadEmails"`
 	Threads       int64 `bson:"threads"`
 	UnreadThreads int64 `bson:"unreadThreads"`
+	Deleted       int64 `bson:"deleted"`
 }
 
 func newMailboxDoc(m store.MailboxRecord) mailboxDoc {
@@ -117,7 +118,11 @@ type emailDoc struct {
 	Keywords      []store.Keyword `bson:"keywords,omitempty"`
 	Created       store.ModSeq    `bson:"createdModSeq"`
 	Changed       store.ModSeq    `bson:"modSeq"` // unique
+	Toggled       store.ModSeq    `bson:"toggledModSeq,omitempty"`
 	Envelope      *envelopeDoc    `bson:"envelope,omitempty"`
+	Parser        int             `bson:"parser,omitempty"`
+	Preview       string          `bson:"preview,omitempty"`
+	HasAttachment bool            `bson:"hasAttachment,omitempty"`
 	DestroyedAt   time.Time       `bson:"destroyedAt,omitempty"`
 }
 
@@ -163,6 +168,10 @@ func newEmailDoc(e store.EmailRecord) emailDoc {
 		Keywords:      e.Keywords,
 		Created:       e.Created,
 		Changed:       e.Changed,
+		Toggled:       e.Toggled,
+		Parser:        e.Content.Parser,
+		Preview:       e.Content.Preview,
+		HasAttachment: e.Content.HasAttachment,
 		DestroyedAt:   e.DestroyedAt,
 	}
 	for _, p := range e.Placements {
@@ -201,8 +210,10 @@ func (doc emailDoc) record() store.EmailRecord {
 			Size:       doc.Size,
 			ReceivedAt: doc.ReceivedAt.UTC(),
 			Keywords:   doc.Keywords,
+			Content:    store.Content{Preview: doc.Preview, HasAttachment: doc.HasAttachment, Parser: doc.Parser},
 			Created:    doc.Created,
 			Changed:    doc.Changed,
+			Toggled:    doc.Toggled,
 		},
 		ThreadKeys:    doc.ThreadKeys,
 		ThreadSubject: doc.ThreadSubject,

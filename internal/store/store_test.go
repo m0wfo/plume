@@ -262,7 +262,7 @@ func testAdd(t *testing.T, backend store.Backend) {
 	work := must[store.Mailbox](t)(a.CreateMailbox(ctx, store.NewMailbox{Name: "Work"}))
 	message := "Message-ID: <1@x>\nSubject: Hello\n\nHi\n"
 	add := store.NewEmail{
-		Mailbox:    work.ID,
+		Mailboxes:  []store.MailboxID{work.ID},
 		Message:    []byte(message),
 		ReceivedAt: time.Date(2020, 2, 3, 4, 5, 6, 7, time.FixedZone("", 3600)),
 		Keywords:   []store.Keyword{"$Seen", "b", "B"},
@@ -291,11 +291,178 @@ func testAdd(t *testing.T, backend store.Backend) {
 	}
 	_, err = a.Add(ctx, add)
 	wantErr(t, err, store.ErrAccountFull)
-	add.Mailbox = "f0"
+	add.Mailboxes = []store.MailboxID{"f0"}
 	_, err = a.Add(ctx, add)
 	wantErr(t, err, store.ErrNoMailbox)
 	if n := len(index(t, a, work.ID)); n != 2 {
 		t.Errorf("%d emails, want 2", n)
+	}
+}
+
+// TestPagesOfChanges checks that a client hears of a new email that changes again
+// while the client reads the changes page by page.
+func TestPagesOfChanges(t *testing.T) { testservers.Each(t, testPagesOfChanges) }
+
+func testPagesOfChanges(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
+	start := must[store.State](t)(a.State(t.Context()))
+	first, second := deliver(t, a, "Subject: 1"), deliver(t, a, "Subject: 2")
+	must[store.Email](t)(update(t, a, store.EmailUpdate{ID: first.ID, AddKeywords: []store.Keyword{store.Seen}}))
+
+	page := must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), start, 1))
+	if !page.More || !slices.Equal(page.Created, []store.EmailID{second.ID}) {
+		t.Errorf("first page = %+v", page)
+	}
+	page = must[store.Changes[store.EmailID]](t)(a.EmailChanges(t.Context(), page.New, 1))
+	if page.More || !slices.Equal(page.Created, []store.EmailID{first.ID}) {
+		t.Errorf("second page = %+v", page)
+	}
+	if want := must[store.State](t)(a.State(t.Context())); page.New != want {
+		t.Errorf("the pages lead to %+v, want %+v", page.New, want)
+	}
+}
+
+func TestDestroy(t *testing.T) { testservers.Each(t, testDestroy) }
+
+func testDestroy(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
+	inbox, drafts := mailboxes(t, a)[0], mailboxes(t, a)[1]
+	email := must[store.Email](t)(a.Add(t.Context(), store.NewEmail{
+		Mailboxes: []store.MailboxID{inbox.ID, drafts.ID}, Message: []byte("Subject: x\r\n\r\n<b>Hi</b>"),
+	}))
+	if len(email.Placements) != 2 || email.Content.Preview != "<b>Hi</b>" {
+		t.Errorf("email = %+v", email)
+	}
+	_, err := update(t, a, store.EmailUpdate{ID: email.ID, RemoveFrom: []store.MailboxID{inbox.ID, drafts.ID}, HideDeleted: true})
+	wantErr(t, err, store.ErrLastMailbox)
+	_, err = update(t, a, store.EmailUpdate{ID: email.ID, SetMailboxes: &[]store.MailboxID{"f0"}})
+	wantErr(t, err, store.ErrNoMailbox)
+
+	list, _, err := a.List(t.Context(), drafts.ID)
+	if err != nil || len(list) != 1 || list[0].ID != email.ID || list[0].Thread != email.Thread || list[0].Content.Parser == 0 {
+		t.Errorf("list = %+v, %v", list, err)
+	}
+	missing, err := a.Destroy(t.Context(), []store.EmailID{"m0", email.ID})
+	if err != nil || !slices.Equal(missing, []store.EmailID{"m0"}) {
+		t.Errorf("missing = %v, %v", missing, err)
+	}
+	if list, _, err := a.List(t.Context(), ""); err != nil || len(list) != 0 {
+		t.Errorf("list = %+v, %v", list, err)
+	}
+	for _, m := range mailboxes(t, a) {
+		if m.Counts != (store.MailboxCounts{}) {
+			t.Errorf("counts of %s = %+v", m.Name, m.Counts)
+		}
+	}
+}
+
+// TestHidden checks that JMAP clients don't see emails that are marked \Deleted.
+func TestHidden(t *testing.T) { testservers.Each(t, testHidden) }
+
+func testHidden(t *testing.T, backend store.Backend) {
+	_, a := open(t, backend, 1<<20)
+	ctx := t.Context()
+	first, second := deliver(t, a, "Message-ID: <1@x>"), deliver(t, a, "References: <1@x>")
+	inbox := first.Placements[0].Mailbox
+	work := must[store.Mailbox](t)(a.CreateMailbox(ctx, store.NewMailbox{Name: "Work"})).ID
+	mark := func(id store.EmailID, in store.MailboxID, deleted bool) {
+		t.Helper()
+		must[store.Email](t)(update(t, a, store.EmailUpdate{ID: id, SetDeleted: map[store.MailboxID]bool{in: deleted}}))
+	}
+	check := func(since store.State, want store.Changes[store.EmailID], wantThreads store.Changes[store.ThreadID]) {
+		t.Helper()
+		emails := must[store.Changes[store.EmailID]](t)(a.EmailChanges(ctx, since, 10))
+		want.New = emails.New
+		if !reflect.DeepEqual(emails, want) {
+			t.Errorf("email changes = %+v, want %+v", emails, want)
+		}
+		threads := must[store.Changes[store.ThreadID]](t)(a.ThreadChanges(ctx, since, 10))
+		wantThreads.New = threads.New
+		if !reflect.DeepEqual(threads, wantThreads) {
+			t.Errorf("thread changes = %+v, want %+v", threads, wantThreads)
+		}
+	}
+	type (
+		emails  = store.Changes[store.EmailID]
+		threads = store.Changes[store.ThreadID]
+	)
+	firstID, secondID, thread := []store.EmailID{first.ID}, []store.EmailID{second.ID}, []store.ThreadID{first.Thread}
+
+	start := must[store.State](t)(a.State(ctx))
+	mark(first.ID, inbox, true)
+	check(start, emails{Destroyed: firstID}, threads{Updated: thread})
+	if c := mailboxes(t, a)[0].Counts; c != (store.MailboxCounts{Emails: 1, UnreadEmails: 1, Threads: 1, UnreadThreads: 1, Deleted: 1}) {
+		t.Errorf("counts = %+v", c)
+	}
+	if list, _, err := a.Threads(ctx, thread); err != nil || !slices.Equal(list[first.Thread], secondID) {
+		t.Errorf("threads = %v, %v", list, err)
+	}
+	hidden := must[store.State](t)(a.State(ctx))
+
+	// For a JMAP client, it can't be changed or destroyed. What others do to it is
+	// no change.
+	_, err := update(t, a, store.EmailUpdate{ID: first.ID, HideDeleted: true, AddTo: []store.MailboxID{work}})
+	wantErr(t, err, store.ErrNoEmail)
+	if missing, err := a.Destroy(ctx, firstID); err != nil || len(missing) != 1 {
+		t.Errorf("missing = %v, %v", missing, err)
+	}
+	must[store.Email](t)(update(t, a, store.EmailUpdate{ID: first.ID, AddKeywords: []store.Keyword{"x"}}))
+	check(hidden, emails{}, threads{})
+	check(start, emails{Destroyed: firstID}, threads{Updated: thread})
+
+	mark(first.ID, inbox, false)
+	check(hidden, emails{Created: firstID}, threads{Updated: thread})
+	mark(first.ID, inbox, true)
+	mark(second.ID, inbox, true)
+	check(start, emails{Destroyed: []store.EmailID{first.ID, second.ID}}, threads{Destroyed: thread})
+	check(hidden, emails{Destroyed: []store.EmailID{first.ID, second.ID}}, threads{Destroyed: thread})
+	gone := must[store.State](t)(a.State(ctx))
+	if err := a.Expunge(ctx, inbox, firstID); err != nil {
+		t.Fatal(err)
+	}
+	check(gone, emails{}, threads{})
+
+	// An email stays as long as it isn't marked in one of its mailboxes.
+	mark(second.ID, inbox, false)
+	check(gone, emails{Created: secondID}, threads{Created: thread})
+	must[store.Email](t)(update(t, a, store.EmailUpdate{ID: second.ID, AddTo: []store.MailboxID{work}}))
+	before := must[store.State](t)(a.State(ctx))
+	mark(second.ID, inbox, true)
+	check(before, emails{Updated: secondID}, threads{})
+	_, err = update(t, a, store.EmailUpdate{ID: second.ID, HideDeleted: true, RemoveFrom: []store.MailboxID{work}})
+	wantErr(t, err, store.ErrLastMailbox)
+	moved := must[store.Email](t)(update(t, a, store.EmailUpdate{
+		ID: second.ID, HideDeleted: true, RemoveFrom: []store.MailboxID{work}, AddTo: []store.MailboxID{inbox},
+	}))
+	if want := []store.Placement{{Mailbox: inbox, UID: 2}}; !slices.Equal(moved.Placements, want) {
+		t.Errorf("placements = %v, want %v", moved.Placements, want)
+	}
+
+	// A mailbox that looks empty can be destroyed.
+	must[store.Email](t)(update(t, a, store.EmailUpdate{ID: second.ID, AddTo: []store.MailboxID{work}, SetDeleted: map[store.MailboxID]bool{work: true}}))
+	wantErr(t, a.DestroyMailbox(ctx, work, false), nil)
+	if stored, _, err := a.Emails(ctx, secondID); err != nil || len(stored) != 1 || len(stored[0].Placements) != 1 {
+		t.Errorf("stored = %+v, %v", stored, err)
+	}
+}
+
+func TestUpload(t *testing.T) { testservers.Each(t, testUpload) }
+
+func testUpload(t *testing.T, backend store.Backend) {
+	st, a := open(t, backend, 1<<20)
+	id := must[store.BlobID](t)(a.Upload(t.Context(), []byte("data")))
+	r := must[io.ReadCloser](t)(a.Blob(t.Context(), id))
+	defer r.Close()
+	if data, err := io.ReadAll(r); err != nil || string(data) != "data" {
+		t.Errorf("data = %q, %v", data, err)
+	}
+
+	other := must[store.AccountID](t)(st.AddAccount(t.Context(), "bob@example.com", store.Login{}))
+	b := must[*store.Account](t)(st.Open(t.Context(), other))
+	mine := must[store.AccountID](t)(st.ByAddress(t.Context(), alice))
+	for _, blob := range []store.BlobID{id, "", "b0", store.BlobID("../" + string(mine) + "/" + string(id))} {
+		_, err := b.Blob(t.Context(), blob)
+		wantErr(t, err, store.ErrNoBlob)
 	}
 }
 
@@ -561,6 +728,7 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 	state := must[store.State](t)(a.State(ctx))
 	knownEmails := make(map[store.EmailID]store.Email)
 	knownMailboxes := make(map[store.MailboxID]store.Mailbox)
+	knownThreads := make(map[store.ThreadID][]store.EmailID)
 	for _, m := range mailboxes(t, a) {
 		knownMailboxes[m.ID] = m
 	}
@@ -582,9 +750,27 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 				ids = append(ids, entry.ID)
 			}
 		}
-		switch n := rng.IntN(20); {
+		switch n := rng.IntN(25); {
+		case n >= 22:
+			in := pick()
+			for _, id := range ids {
+				if _, err := update(t, a, store.EmailUpdate{ID: id, SetDeleted: map[store.MailboxID]bool{in: n > 22}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		case n == 20:
+			if _, err := a.Destroy(ctx, ids); err != nil {
+				t.Fatal(err)
+			}
+		case n == 21:
+			set := []store.MailboxID{pick()}
+			for _, id := range ids {
+				if email, err := update(t, a, store.EmailUpdate{ID: id, SetMailboxes: &set}); err != nil || len(email.Placements) != 1 {
+					t.Fatal(email, err)
+				}
+			}
 		case n == 0:
-			email, err := a.Add(ctx, store.NewEmail{Mailbox: pick(), Message: []byte("Subject: x\r\n\r\n"), Keywords: []store.Keyword{store.Draft}})
+			email, err := a.Add(ctx, store.NewEmail{Mailboxes: []store.MailboxID{pick()}, Message: []byte("Subject: x\r\n\r\n"), Keywords: []store.Keyword{store.Draft}})
 			if err != nil || len(email.Placements) != 1 {
 				t.Fatal(email, err)
 			}
@@ -624,6 +810,11 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 		target := must[store.State](t)(a.State(ctx))
 		for from := state; ; {
 			c := must[store.Changes[store.EmailID]](t)(a.EmailChanges(ctx, from, 3))
+			for _, id := range c.Updated {
+				if _, ok := knownEmails[id]; !ok {
+					t.Fatalf("step %d: %s is listed as updated, but the client never heard of it", step, id)
+				}
+			}
 			emails, _, err := a.Emails(ctx, slices.Concat(c.Created, c.Updated))
 			if err != nil {
 				t.Fatal(err)
@@ -640,6 +831,45 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 				}
 				break
 			}
+		}
+		for from := state; ; {
+			c := must[store.Changes[store.ThreadID]](t)(a.ThreadChanges(ctx, from, 3))
+			for _, id := range c.Updated {
+				if _, ok := knownThreads[id]; !ok {
+					t.Fatalf("step %d: %s is listed as updated, but the client never heard of it", step, id)
+				}
+			}
+			threads, _, err := a.Threads(ctx, slices.Concat(c.Created, c.Updated))
+			if err != nil {
+				t.Fatal(err)
+			}
+			maps.Copy(knownThreads, threads)
+			for _, id := range c.Destroyed {
+				delete(knownThreads, id)
+			}
+			if from = c.New; !c.More {
+				break
+			}
+		}
+		inThreads := 0
+		for _, emails := range knownThreads {
+			inThreads += len(emails)
+		}
+		shown, _, err := a.List(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shown = slices.DeleteFunc(shown, func(e store.Email) bool { return len(e.Shown()) == 0 })
+		if len(shown) != len(knownEmails) {
+			t.Fatalf("step %d: the client has %d emails, want %d", step, len(knownEmails), len(shown))
+		}
+		for id, email := range knownEmails {
+			if !slices.Contains(knownThreads[email.Thread], id) {
+				t.Fatalf("step %d: the client's thread %s lacks %s", step, email.Thread, id)
+			}
+		}
+		if inThreads != len(knownEmails) {
+			t.Fatalf("step %d: %d emails in threads, want %d", step, inThreads, len(knownEmails))
 		}
 		c := must[store.Changes[store.MailboxID]](t)(a.MailboxChanges(ctx, state, 100))
 		current := make(map[store.MailboxID]store.Mailbox)
@@ -663,6 +893,18 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 			var want store.MailboxCounts
 			threads, unread := make(map[store.ThreadID]bool), make(map[store.ThreadID]bool)
 			for _, entry := range index(t, a, id) {
+				key := fmt.Sprint(id, entry.UID)
+				if owner := cmp.Or(uidOwner[key], entry.ID); owner != entry.ID {
+					t.Fatalf("step %d: UID %d was used twice", step, entry.UID)
+				} else if uidOwner[key] == "" && entry.UID <= lastUID[id] {
+					t.Fatalf("step %d: UID %d came after %d", step, entry.UID, lastUID[id])
+				}
+				uidOwner[key] = entry.ID
+				if entry.Deleted {
+					want.Deleted++
+					continue
+				}
+
 				email, ok := knownEmails[entry.ID]
 				if !ok || email.Changed != entry.Changed || !slices.Equal(email.Keywords, entry.Keywords) {
 					t.Fatalf("step %d: the client has %+v, want %+v", step, email, entry)
@@ -674,14 +916,6 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 					want.UnreadEmails++
 					unread[email.Thread] = true
 				}
-
-				key := fmt.Sprint(id, entry.UID)
-				if owner := cmp.Or(uidOwner[key], email.ID); owner != email.ID {
-					t.Fatalf("step %d: UID %d was used twice", step, entry.UID)
-				} else if uidOwner[key] == "" && entry.UID <= lastUID[id] {
-					t.Fatalf("step %d: UID %d came after %d", step, entry.UID, lastUID[id])
-				}
-				uidOwner[key] = email.ID
 			}
 			lastUID[id] = m.UIDNext - 1
 			want.Threads, want.UnreadThreads = int64(len(threads)), int64(len(unread))
@@ -690,8 +924,8 @@ func testRandomChanges(t *testing.T, backend store.Backend) {
 			}
 		}
 		for _, email := range knownEmails {
-			placements -= len(email.Placements)
-			if len(email.Placements) == 0 {
+			placements -= len(email.Shown())
+			if len(email.Shown()) == 0 {
 				t.Fatalf("step %d: %s is in no mailbox", step, email.ID)
 			}
 		}

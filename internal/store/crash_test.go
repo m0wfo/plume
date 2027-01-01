@@ -45,6 +45,10 @@ func runWorker(worker string) error {
 	if err != nil {
 		return err
 	}
+	folders, _, err := a.Mailboxes(ctx)
+	if err != nil {
+		return err
+	}
 	for i := 0; ; i++ {
 		message := fmt.Sprintf("%s.%d", name, i)
 		email, err := a.Deliver(ctx, workerDelivery(message))
@@ -52,6 +56,16 @@ func runWorker(worker string) error {
 			return err
 		}
 		fmt.Println(message, email.ID)
+		// Save and replace a draft, as a JMAP client does.
+		draft, err := a.Add(ctx, store.NewEmail{
+			Mailboxes: []store.MailboxID{folders[1].ID, folders[2].ID}, Message: []byte("Subject: draft\r\n\r\n"), Keywords: []store.Keyword{store.Draft},
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := a.Destroy(ctx, []store.EmailID{draft.ID}); err != nil {
+			return err
+		}
 		// Change it in a way that also changes the counts.
 		_, err = a.Update(ctx, []store.EmailUpdate{{ID: email.ID, AddKeywords: []store.Keyword{store.Seen}}})
 		if err != nil {
@@ -179,6 +193,18 @@ func TestKilledProcesses(t *testing.T) {
 		t.Errorf("counts = %+v, want %+v", c, want)
 	}
 
+	// Each killed process can leave one draft, which is in both of its folders.
+	left, right := index(t, a, mailboxes(t, a)[1].ID), index(t, a, mailboxes(t, a)[2].ID)
+	sameEmail := func(a, b store.IndexEntry) bool { return a.ID == b.ID }
+	if !slices.EqualFunc(left, right, sameEmail) || len(left) > rounds*perRound {
+		t.Errorf("drafts are in one folder: %v\nand in the other: %v", left, right)
+	}
+	for _, m := range mailboxes(t, a)[1:3] {
+		if m.Counts.Emails != int64(len(left)) {
+			t.Errorf("counts of %s = %+v, want %d emails", m.Name, m.Counts, len(left))
+		}
+	}
+
 	// Senders that got no answer send the message again.
 	repeats := 0
 	for message, id := range saved {
@@ -205,11 +231,15 @@ func TestKilledProcesses(t *testing.T) {
 	}
 	before := count()
 	clock.advance(25 * time.Hour)
+	if err := st.CleanUp(t.Context()); err != nil { // the destroyed drafts
+		t.Fatal(err)
+	}
+	before = min(before, count())
 	if err := st.DeleteUnusedBlobs(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if after := count(); after != len(entries) {
-		t.Errorf("%d raw messages for %d emails", after, len(entries))
+	if after, want := count(), len(entries)+len(left); after != want {
+		t.Errorf("%d raw messages for %d emails", after, want)
 	} else {
 		t.Logf("the crashes left %d raw messages behind", before-after)
 	}

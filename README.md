@@ -1,6 +1,6 @@
 # plume
 
-A small mail server in one Go binary. It receives mail over SMTP and serves it over IMAP. It keeps mail in
+A small mail server in one Go binary. It receives mail over SMTP and serves it over IMAP and JMAP. It keeps mail in
 [DocumentDB](https://github.com/documentdb/documentdb) and an S3-compatible bucket, or in memory to try it out.
 
 ## Run
@@ -38,6 +38,8 @@ printf 'From: bob@example.org\nTo: alice@example.com\nSubject: Hello\n\nLunch to
 curl 'imap://127.0.0.1:1143/INBOX;MAILINDEX=1' -u alice@example.com
 ```
 
+[JMAP](#jmap) is at `http://127.0.0.1:8080`.
+
 ## Options
 
 Each option is a flag or an environment variable. The flag wins if both are set.
@@ -53,6 +55,8 @@ Each option is a flag or an environment variable. The flag wins if both are set.
 | `--smtp-addr` | `PLUME_SMTP_ADDR` | `127.0.0.1:2525` | Where to receive mail |
 | `--imap-addr` | `PLUME_IMAP_ADDR` | `127.0.0.1:1143` | Where to serve IMAP. It has to be on this machine unless `--imap-proxy` is set |
 | `--imap-proxy` | `PLUME_IMAP_PROXY` | `none` | What handles TLS in front of IMAP. See [TLS](#tls) |
+| `--jmap-addr` | `PLUME_JMAP_ADDR` | `127.0.0.1:8080` | Where to serve [JMAP](#jmap). It has to be on this machine unless `--jmap-proxy` is set |
+| `--jmap-proxy` | `PLUME_JMAP_PROXY` | `none` | What handles TLS in front of JMAP. See [TLS](#tls) |
 | `--hostname` | `PLUME_HOSTNAME` | `localhost` | The name that the SMTP server gives for itself |
 | `--max-message-bytes` | `PLUME_MAX_MESSAGE_BYTES` | 10 MiB | Larger messages are refused |
 | `--max-mailbox-bytes` | `PLUME_MAX_MAILBOX_BYTES` | 64 MiB | The most mail to keep for each user. Mail that does not fit is refused, and the sender can retry later. Deleted mail doesn't count, but takes up space for another day |
@@ -74,7 +78,7 @@ export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=…
 - **After a crash**, no confirmed mail is lost. DocumentDB can keep one account locked for 30 seconds, so new mail and flag changes for
   it wait. Creating accounts can wait as long. Raw messages that were left behind are deleted after a day.
 - **Several plume processes** can share the same storage. But if mail arrives through one process, an `IDLE` connection on another
-  doesn't report it yet. The client sees it at its next command.
+  doesn't report it yet. The client sees it at its next command. JMAP clients hear of it within 5 seconds.
 
 ## Users
 
@@ -110,6 +114,26 @@ the same ones. All but `INBOX` can be renamed or deleted, and are not created ag
 - Deleting a folder deletes the messages that are in no other folder.
 - Subscriptions belong to the folder, so they go when it is deleted.
 
+## JMAP
+
+JMAP is for webmail and other apps that talk JSON over HTTP. plume has the [core](https://www.rfc-editor.org/rfc/rfc8620) and
+[mail](https://www.rfc-editor.org/rfc/rfc8621) standards. Clients start at `/.well-known/jmap`, which leads to everything else:
+
+```bash
+curl http://127.0.0.1:8080/.well-known/jmap -u alice@example.com
+```
+
+- **It has** folders, threads, search with highlighted results, reading and changing mail, drafts with attachments, importing, uploads, downloads, and
+  a stream of events for live updates.
+- **Left out:** sending mail, sender identities, vacation replies, and push to phones through another service. Clients can see that from the
+  session. Copying between accounts always fails, because every user has one.
+- Searching inside messages reads each one that the other conditions leave over, so it is slow in a large mailbox. Words in quotes have to be together.
+- In one call, folders can't swap names, and a folder can't take the name of one that the call deletes.
+- A message that an IMAP client has marked as deleted, but not removed yet, is not shown.
+- One request can have 32 calls of 500 objects, and an account 8 requests and 50 event streams at a time. An upload can be as large as a
+  message, and is deleted after about a day unless it became part of one.
+- Web apps on any site can use it, but only with a password or token that they have.
+
 ## Signing in
 
 The username is the email address and the password is an app password. plume asks the identity provider about it with
@@ -122,12 +146,13 @@ The username is the email address and the password is an app password. plume ask
 - If the identity provider can't answer, app passwords that it confirmed in the last hour keep working. Others get a temporary
   error, not "wrong password". Mail still arrives.
 - Each network address can try 20 different wrong passwords in 5 minutes. After that, new ones get the temporary error.
+- JMAP takes the same address and app password with HTTP Basic authentication. It also takes an app password alone as a `Bearer` token.
 - App passwords are held only in memory, and never logged.
 
 ## TLS
 
 plume has no TLS. A load balancer or similar has to handle it, and pass the plain connection on. Until you say so with
-`--imap-proxy`, plume serves IMAP only to its own machine.
+`--imap-proxy` and `--jmap-proxy`, plume serves IMAP and JMAP only to its own machine.
 
 plume limits wrong passwords for each client address, so it has to know that address. Otherwise one attacker could stop everyone from
 signing in on a new device. Choose how the proxy passes it on:
@@ -137,7 +162,12 @@ signing in on a new device. Choose how the proxy passes it on:
   Fly.io with the `proxy_proto` handler. Connections without one are refused. Don't use this with an AWS
   Network Load Balancer: it can hold the header back until the client sends something, and IMAP clients wait for the server first.
 
-Make sure that only the proxy can reach plume's IMAP port. Mail apps should use port 993 with TLS from the start, because plume
+- `x-forwarded-for`, only for JMAP: the proxy adds the client's address at the end of that HTTP header, as an AWS Application Load Balancer does. On
+  Fly.io, use `proxy-protocol` instead, because it ends the header with an address of its own.
+
+The proxy in front of JMAP has to pass on the `Host` header, because the addresses in the session are built from it.
+
+Make sure that only the proxy can reach plume's IMAP and JMAP ports. Mail apps should use port 993 with TLS from the start, because plume
 does not offer `STARTTLS`.
 
 ## What it does and doesn't do
@@ -146,19 +176,21 @@ does not offer `STARTTLS`.
   send it again, and the others don't get it twice. This needs a `Message-ID`, which mail servers add.
 - Messages are stored as they arrive, with `Return-Path` and `Received` headers added. HTML and attachments are neither
   blocked nor treated specially.
-- Clients can read, search, flag and delete mail, file it in [folders](#folders), and add drafts and sent mail. `IDLE` reports new mail
+- Mail apps can read, search, flag and delete mail, file it in [folders](#folders), and add drafts and sent mail. `IDLE` reports new mail
   at once.
 - There is no spam filtering and no SPF, DKIM or DMARC check. SMTP has no `STARTTLS` either, so other servers deliver mail unencrypted.
 
 ## Layout
 
-- `internal/store` has the rules for mail, such as UIDs, threads, counts and changes. It does not depend on SMTP or IMAP, so a JMAP
-  server can use it too. The [data model](decisions/0000-data-model.md) explains it.
+- `internal/store` has the rules for mail, such as UIDs, threads, counts and changes. It does not depend on
+  SMTP, IMAP or JMAP. The [data model](decisions/0000-data-model.md) explains it.
 - `internal/store/mongodb` keeps accounts and everything about mail except the raw messages, which are in `internal/store/s3`.
   `internal/store/memory` replaces both when plume runs without them. All implement the interfaces in `internal/store/backend.go`.
 - `internal/smtpd` delivers to the store, with [go-smtp](https://github.com/emersion/go-smtp).
+- `internal/message` takes messages apart: header fields, text and attachments.
 - `internal/auth` checks app passwords.
 - `internal/imapd` serves the store, with [go-imap](https://github.com/emersion/go-imap) v2.
+- `internal/jmapd` serves the store over JMAP.
 
 ## Tests
 
@@ -176,6 +208,7 @@ On Ubuntu 26.04, `mbsync` can't read the test's files in `/tmp` until you allow 
 
 Every pull request runs it, and there a test that lacks a server or `mbsync` fails instead of being skipped. It covers:
 
-- The store, and every SMTP and IMAP test, on DocumentDB and an S3 server as well as in memory.
+- The store, and every SMTP, IMAP and JMAP test, on DocumentDB and an S3 server as well as in memory.
 - Crashes while mail arrives: plume is killed, the database is killed, or the answer to a commit is lost.
-- plume as a separate process: a restart after a crash, and two copies of a mailbox that `mbsync` keeps the same.
+- plume as a separate process: a restart after a crash, and two copies of a mailbox that `mbsync` keeps the same, and a
+  JMAP [client library](https://git.sr.ht/~rockorager/go-jmap) that reads mail and saves a draft.

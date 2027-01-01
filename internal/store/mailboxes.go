@@ -13,14 +13,15 @@ var (
 	ErrMailboxName     = errors.New("invalid mailbox name")
 	ErrMailboxExists   = errors.New("a mailbox with this name or role exists")
 	ErrMailboxParent   = errors.New("invalid parent mailbox")
-	ErrMailboxInbox    = errors.New("the INBOX can't be renamed, moved or destroyed")
+	ErrMailboxInbox    = errors.New("the INBOX can't be renamed, moved, destroyed or used for something else")
 	ErrMailboxChildren = errors.New("the mailbox contains other mailboxes")
 	ErrMailboxEmails   = errors.New("the mailbox contains emails")
 )
 
 const (
-	inboxName      = "INBOX"
-	maxMailboxName = 255 // bytes
+	inboxName = "INBOX"
+	// MaxMailboxName is how long a name can be, in bytes.
+	MaxMailboxName = 255
 )
 
 // firstMailboxes are the mailboxes of a new account. Without the ones after INBOX,
@@ -97,7 +98,7 @@ func (t *txn) createMailbox(n NewMailbox) (*MailboxRecord, error) {
 
 // CheckMailboxName returns ErrMailboxName if no mailbox can have this name.
 func CheckMailboxName(name string) error {
-	if name == "" || len(name) > maxMailboxName || !utf8.ValidString(name) ||
+	if name == "" || len(name) > MaxMailboxName || !utf8.ValidString(name) ||
 		strings.ContainsFunc(name, func(r rune) bool { return r == '/' || unicode.IsControl(r) }) {
 		return ErrMailboxName
 	}
@@ -135,6 +136,7 @@ func (t *txn) checkMailbox(m *MailboxRecord) error {
 type MailboxUpdate struct {
 	Name         *string
 	ParentID     *MailboxID
+	Role         *Role
 	SortOrder    *uint32
 	IsSubscribed *bool
 }
@@ -150,12 +152,13 @@ func (a *Account) UpdateMailbox(ctx context.Context, id MailboxID, u MailboxUpda
 		old := *m
 		set(&m.Name, u.Name)
 		set(&m.ParentID, u.ParentID)
+		set(&m.Role, u.Role)
 		set(&m.SortOrder, u.SortOrder)
 		set(&m.IsSubscribed, u.IsSubscribed)
 		if *m == old {
 			return nil
 		}
-		if m.Role == Inbox && (m.Name != old.Name || m.ParentID != old.ParentID) {
+		if old.Role == Inbox && (m.Name != old.Name || m.ParentID != old.ParentID || m.Role != Inbox) {
 			return ErrMailboxInbox
 		}
 		if err := t.checkMailbox(m); err != nil {
@@ -179,9 +182,11 @@ func set[T any](field *T, value *T) {
 
 // DestroyMailbox destroys a mailbox that has no children. With removeEmails, it
 // first takes all emails out of it, and destroys those that are in no other
-// mailbox. Without, it returns ErrMailboxEmails if there are any.
+// mailbox. Without, it only does that to emails that are marked \Deleted there, and
+// returns ErrMailboxEmails if there are others.
 func (a *Account) DestroyMailbox(ctx context.Context, id MailboxID, removeEmails bool) error {
 	for {
+		empty := false // for JMAP
 		err := a.write(ctx, func(t *txn) error {
 			m := t.mailbox(id)
 			switch {
@@ -193,14 +198,15 @@ func (a *Account) DestroyMailbox(ctx context.Context, id MailboxID, removeEmails
 				return other.ParentID == id && other.DestroyedAt.IsZero()
 			}):
 				return ErrMailboxChildren
-			case m.Counts.Emails > 0:
+			case m.Counts.Emails+m.Counts.Deleted > 0:
+				empty = m.Counts.Emails == 0
 				return ErrMailboxEmails
 			}
 			*m = MailboxRecord{Mailbox: Mailbox{ID: id, Created: m.Created}, DestroyedAt: t.now}
 			t.changed[id] = true
 			return nil
 		})
-		if !removeEmails || !errors.Is(err, ErrMailboxEmails) {
+		if !removeEmails && !empty || !errors.Is(err, ErrMailboxEmails) {
 			return err
 		}
 
@@ -208,6 +214,16 @@ func (a *Account) DestroyMailbox(ctx context.Context, id MailboxID, removeEmails
 		entries, err := a.db.Index(ctx, id)
 		if err != nil {
 			return err
+		}
+		if !removeEmails {
+			ids := make([]EmailID, len(entries))
+			for i, entry := range entries {
+				ids[i] = entry.ID
+			}
+			if err := a.Expunge(ctx, id, ids); err != nil {
+				return err
+			}
+			continue
 		}
 		updates := make([]EmailUpdate, len(entries))
 		for i, entry := range entries {

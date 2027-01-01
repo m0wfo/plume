@@ -58,6 +58,7 @@ type Config struct {
 type Accounts interface {
 	ByAddress(ctx context.Context, address string) (store.AccountID, error)
 	SignIn(ctx context.Context, address string, login store.Login, verifiedEmail string) (store.AccountID, error)
+	SignInLogin(ctx context.Context, login store.Login, verifiedEmail string) (store.AccountID, error)
 }
 
 // Checker checks app passwords. It is safe for concurrent use.
@@ -151,32 +152,54 @@ func (c *Checker) Check(ctx context.Context, address, password string, from neti
 		return "", time.Time{}, ErrUnavailable
 	}
 
-	hash := tokenHash(sha256.Sum256([]byte(password)))
+	id, _, again, err = c.signIn(ctx, address, password, from)
+	return id, again, err
+}
+
+// CheckToken does the same for a token that came without an address. It also
+// returns the email address of the person, if the identity provider has verified
+// it.
+func (c *Checker) CheckToken(ctx context.Context, token string, from netip.Addr) (id store.AccountID, email string, again time.Time, err error) {
+	if token == "" {
+		return "", "", time.Time{}, ErrRefused
+	}
+	return c.signIn(ctx, "", token, from)
+}
+
+// signIn checks a token and finds the account of its owner, which must have the
+// address if there is one.
+func (c *Checker) signIn(ctx context.Context, address, token string, from netip.Addr) (id store.AccountID, email string, again time.Time, err error) {
+	hash := tokenHash(sha256.Sum256([]byte(token)))
 	// Mail apps open several connections at once. One question is enough.
-	v, err, _ := c.asking.Do(string(hash[:]), func() (any, error) { return c.lookUp(hash, password, from) })
+	v, err, _ := c.asking.Do(string(hash[:]), func() (any, error) { return c.lookUp(hash, token, from) })
 	if err != nil {
-		return "", time.Time{}, err
+		return "", "", time.Time{}, err
 	}
 	ans := v.(answer)
 	refusal := ans.refusal
 	if refusal == "" {
-		id, err = c.accounts.SignIn(ctx, address, store.Login{Issuer: c.issuer, Subject: ans.subject}, ans.email)
+		login := store.Login{Issuer: c.issuer, Subject: ans.subject}
+		if address == "" {
+			id, err = c.accounts.SignInLogin(ctx, login, ans.email)
+		} else {
+			id, err = c.accounts.SignIn(ctx, address, login, ans.email)
+		}
 		switch {
 		case err == nil:
-			return id, ans.askAgain, nil
+			return id, ans.email, ans.askAgain, nil
 		case errors.Is(err, store.ErrNoAccount), errors.Is(err, store.ErrNotOwner):
-			refusal = "the app password belongs to someone else"
+			refusal = "the token belongs to someone else, or to nobody here"
 		case errors.Is(err, store.ErrDisabled):
 			refusal = "the account is disabled"
 		case errors.Is(err, store.ErrConflict):
 			refusal = "this person already has another account, or someone else has just signed in to this one"
 		default:
 			c.log.Error("can't look up an account", "err", err)
-			return "", time.Time{}, ErrUnavailable
+			return "", "", time.Time{}, ErrUnavailable
 		}
 	}
 	c.log.Info("sign-in refused", "address", address, "from", from, "reason", refusal)
-	return "", time.Time{}, ErrRefused
+	return "", "", time.Time{}, ErrRefused
 }
 
 // lookUp returns the remembered answer about a token, or asks for a new one.

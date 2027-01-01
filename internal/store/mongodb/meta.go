@@ -170,11 +170,34 @@ func (r reader) Index(ctx context.Context, id store.MailboxID) ([]store.IndexEnt
 	return entries, nil
 }
 
-func (r reader) EmailsInThread(ctx context.Context, id store.ThreadID) ([]store.EmailRecord, error) {
-	return r.findEmails(ctx, bson.D{
-		{Key: "threadId", Value: id},
-		{Key: "destroyedAt", Value: bson.D{{Key: "$exists", Value: false}}},
-	})
+func (r reader) List(ctx context.Context, id store.MailboxID) ([]store.Email, error) {
+	filter := exists
+	if id != "" {
+		filter = bson.D{{Key: "placements.mailboxId", Value: id}} // which destroyed emails don't have
+	}
+	records, err := r.findEmails(ctx, filter, options.Find().SetProjection(bson.D{
+		{Key: "blobId", Value: 1},
+		{Key: "size", Value: 1},
+		{Key: "threadId", Value: 1},
+		{Key: "receivedAt", Value: 1},
+		{Key: "placements", Value: 1},
+		{Key: "keywords", Value: 1},
+		{Key: "createdModSeq", Value: 1},
+		{Key: "modSeq", Value: 1},
+		{Key: "parser", Value: 1},
+		{Key: "hasAttachment", Value: 1},
+	}))
+	return convert(records, func(r store.EmailRecord) store.Email { return r.Email }), err
+}
+
+// exists matches what isn't destroyed.
+var exists = bson.D{{Key: "destroyedAt", Value: bson.D{{Key: "$exists", Value: false}}}}
+
+func (r reader) EmailsInThreads(ctx context.Context, ids []store.ThreadID) ([]store.EmailRecord, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return r.findEmails(ctx, append(in("threadId", ids), exists...))
 }
 
 func (r reader) EmailsByThreadKey(ctx context.Context, keys []string) ([]store.EmailRecord, error) {

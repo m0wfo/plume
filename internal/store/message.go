@@ -1,18 +1,13 @@
 package store
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
 	"slices"
 	"strings"
 
-	"github.com/emersion/go-message"
-	_ "github.com/emersion/go-message/charset" // decodes headers that aren't UTF-8
-	"github.com/emersion/go-message/mail"
-	"github.com/emersion/go-message/textproto"
+	"github.com/m0wfo/plume/internal/message"
 )
 
 // maxThreadKeys limits how many message IDs of one email are used to find its
@@ -26,40 +21,36 @@ const maxEnvelope = 128 << 10
 // maxThreadSubject limits how much of a subject is compared.
 const maxThreadSubject = 1 << 10
 
-// messageID is more tolerant than RFC 5322, because real message IDs are often
-// not quite valid.
-var messageID = regexp.MustCompile(`<([^<>\s]+)>`)
+// parserVersion is the version of what parse finds. Raise it when that changes.
+const parserVersion = 1
 
-// parseEnvelope reads what it can from a message's header. Mail can be malformed
-// in any way, so a field that makes no sense is left empty.
-func parseEnvelope(raw []byte) Envelope {
-	fields, _ := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
-	header := mail.Header{Header: message.Header{Header: fields}}
-
-	var e Envelope
-	subject, _ := header.Subject()
-	e.Subject = validText(subject)
-	e.SentAt, _ = header.Date()
-	for key, list := range map[string]*[]Address{
-		"From": &e.From, "Sender": &e.Sender, "Reply-To": &e.ReplyTo, "To": &e.To, "Cc": &e.CC, "Bcc": &e.BCC,
-	} {
-		addresses, _ := header.AddressList(key)
-		for _, address := range addresses {
-			*list = append(*list, Address{Name: validText(address.Name), Email: validText(address.Address)})
-		}
-	}
-	for key, list := range map[string]*[]string{
-		"Message-Id": &e.MessageID, "In-Reply-To": &e.InReplyTo, "References": &e.References,
-	} {
-		for _, match := range messageID.FindAllStringSubmatch(header.Get(key), -1) {
-			*list = append(*list, validText(match[1]))
-		}
-	}
-	return e
+// parse reads what is kept in the database from a raw message.
+func parse(raw []byte) (Envelope, Content) {
+	m := message.Parse(raw)
+	return ParseEnvelope(m), Content{Preview: m.Preview(), HasAttachment: m.HasAttachment(), Parser: parserVersion}
 }
 
-// validText replaces bytes that aren't UTF-8, which databases refuse.
-func validText(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+// ParseEnvelope reads the envelope of a message. A field that makes no sense is
+// left empty.
+func ParseEnvelope(m *message.Part) Envelope {
+	last := func(name string) string {
+		value, _ := m.Header.Last(name)
+		return value
+	}
+	return Envelope{
+		Subject:    message.Text(last("Subject")),
+		SentAt:     message.Date(last("Date")),
+		From:       message.Addresses(last("From")),
+		Sender:     message.Addresses(last("Sender")),
+		ReplyTo:    message.Addresses(last("Reply-To")),
+		To:         message.Addresses(last("To")),
+		CC:         message.Addresses(last("Cc")),
+		BCC:        message.Addresses(last("Bcc")),
+		MessageID:  message.MessageIDs(last("Message-Id")),
+		InReplyTo:  message.MessageIDs(last("In-Reply-To")),
+		References: message.MessageIDs(last("References")),
+	}
+}
 
 // limit returns an envelope that is small enough to store.
 func (e Envelope) limit() Envelope {
@@ -97,9 +88,9 @@ func threadKeys(e Envelope) []string {
 
 var replyPrefix = regexp.MustCompile(`^(?:re|fwd?)(?:\[\d+\])?:\s*`)
 
-// threadSubject returns the subject in the form in which emails of one thread
-// share it.
-func threadSubject(subject string) string {
+// BaseSubject returns the subject in the form in which emails of one thread share
+// it.
+func BaseSubject(subject string) string {
 	subject = strings.Join(strings.Fields(strings.ToLower(subject)), " ")
 	for {
 		prefix := replyPrefix.FindString(subject)
