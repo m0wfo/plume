@@ -2,12 +2,15 @@ package main
 
 import (
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/alecthomas/kong"
+
+	"github.com/m0wfo/plume/internal/smtpd"
 )
 
 func TestConfig(t *testing.T) {
@@ -38,6 +41,20 @@ func TestConfig(t *testing.T) {
 	}
 	if cfg.IMAPAddr != ":1143" {
 		t.Errorf("the flag did not win over the environment: %q", cfg.IMAPAddr)
+	}
+}
+
+// A wrong certificate must stop plume at the start, not when mail arrives.
+func TestWrongCertificate(t *testing.T) {
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.pem")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, files := range [][2]string{{empty, ""}, {"", empty}, {empty, empty}, {filepath.Join(dir, "missing.pem"), empty}} {
+		if _, err := smtpd.TLSConfig(files[0], files[1], "mx.example.com", slog.New(slog.DiscardHandler)); err == nil {
+			t.Errorf("%q was accepted", files)
+		}
 	}
 }
 
