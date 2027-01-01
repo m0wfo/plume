@@ -178,6 +178,11 @@ func testSetUsers(t *testing.T, backend store.Backend) {
 	// A known login keeps its account when the address changes, and somebody else can
 	// get the old address, whatever the order.
 	set(store.User{Address: "a@x"}, store.User{Address: "new@x", Login: login("a")})
+	if address, err := st.Address(ctx, a); address != "new@x" || err != nil {
+		t.Errorf("address = %q, %v", address, err)
+	}
+	_, err = st.Address(ctx, "a0")
+	wantErr(t, err, store.ErrNoAccount)
 	if find("new@x", nil) != a {
 		t.Error("a user with a new address has another account")
 	}

@@ -1,4 +1,5 @@
-// Package smtpd receives mail over SMTP and delivers it to a store.
+// Package smtpd receives mail over SMTP and delivers it to a store. A second server
+// takes mail from the users' mail apps, and sends it.
 package smtpd
 
 import (
@@ -20,9 +21,13 @@ import (
 // New creates an SMTP server that accepts mail only for accounts in st. It
 // never relays.
 func New(st *store.Store, hostname string, maxMessageBytes int64, log *slog.Logger) *smtp.Server {
-	srv := smtp.NewServer(smtp.BackendFunc(func(c *smtp.Conn) (smtp.Session, error) {
+	return newServer(func(c *smtp.Conn) (smtp.Session, error) {
 		return &session{conn: c, store: st, hostname: hostname, log: log}, nil
-	}))
+	}, hostname, maxMessageBytes, log)
+}
+
+func newServer(newSession smtp.BackendFunc, hostname string, maxMessageBytes int64, log *slog.Logger) *smtp.Server {
+	srv := smtp.NewServer(newSession)
 	srv.Domain = hostname
 	srv.MaxMessageBytes = maxMessageBytes
 	srv.MaxRecipients = 100

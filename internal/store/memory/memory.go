@@ -45,6 +45,17 @@ func (d *directory) Find(_ context.Context, address string) (store.DirectoryEntr
 	return d.entries[id], nil
 }
 
+func (d *directory) Address(_ context.Context, id store.AccountID) (string, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for address, owner := range d.addresses {
+		if owner == id {
+			return address, nil
+		}
+	}
+	return "", store.ErrNoAccount
+}
+
 func (d *directory) Add(_ context.Context, address string, entry store.DirectoryEntry) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

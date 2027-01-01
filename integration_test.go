@@ -26,9 +26,12 @@ import (
 	"git.sr.ht/~rockorager/go-jmap/core/push"
 	"git.sr.ht/~rockorager/go-jmap/mail"
 	"git.sr.ht/~rockorager/go-jmap/mail/email"
+	"git.sr.ht/~rockorager/go-jmap/mail/emailsubmission"
+	"git.sr.ht/~rockorager/go-jmap/mail/identity"
 	"git.sr.ht/~rockorager/go-jmap/mail/mailbox"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
 
 	"github.com/m0wfo/plume/internal/testservers"
@@ -56,9 +59,12 @@ func TestMain(m *testing.M) {
 type plume struct {
 	cmd                          *exec.Cmd
 	smtpAddr, imapAddr, jmapAddr string
+	submissionAddr               string // empty if it can't send
 }
 
 var startedLine = regexp.MustCompile(`msg="plume started" smtp=(\S+) imap=(\S+) jmap=(\S+)`)
+
+var sendingLine = regexp.MustCompile(`msg="sending mail" relay=\S+ submission=(\S+)`)
 
 // provider returns the URL of an identity provider that knows one app password.
 // All tests share it, because an account belongs to a user of one provider.
@@ -77,8 +83,9 @@ var provider = sync.OnceValue(func() string {
 	return url
 })
 
-// startPlume starts plume with one user. Without storage, it keeps mail in memory.
-func startPlume(t *testing.T, storage ...string) *plume {
+// startPlume starts plume with one user. Settings are environment variables. Without
+// storage, it keeps mail in memory.
+func startPlume(t *testing.T, settings ...string) *plume {
 	t.Helper()
 	config := filepath.Join(t.TempDir(), "plume.yaml")
 	text := fmt.Sprintf("oidc: {issuer: %q, client_id: plume}\nusers: [{email: %s}]\n", provider(), testUser)
@@ -86,9 +93,9 @@ func startPlume(t *testing.T, storage ...string) *plume {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(os.Args[0], "--config="+config, "--smtp-addr=127.0.0.1:0", "--imap-addr=127.0.0.1:0", "--jmap-addr=127.0.0.1:0")
+	cmd := exec.Command(os.Args[0], "--config="+config, "--smtp-addr=127.0.0.1:0", "--imap-addr=127.0.0.1:0", "--jmap-addr=127.0.0.1:0", "--submission-addr=127.0.0.1:0")
 	cmd.Env = append(os.Environ(), runVariable+"=1", clientSecretVariable+"=secret")
-	cmd.Env = append(cmd.Env, storage...)
+	cmd.Env = append(cmd.Env, settings...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -98,16 +105,19 @@ func startPlume(t *testing.T, storage ...string) *plume {
 	}
 	var log bytes.Buffer
 	started, ended := make(chan []string, 1), make(chan struct{})
+	p := &plume{cmd: cmd}
 	go func() {
 		defer close(ended)
 		for lines := bufio.NewScanner(stderr); lines.Scan(); {
 			fmt.Fprintln(&log, lines.Text())
+			if match := sendingLine.FindStringSubmatch(lines.Text()); match != nil {
+				p.submissionAddr = match[1] // this line comes first
+			}
 			if match := startedLine.FindStringSubmatch(lines.Text()); match != nil {
 				started <- match
 			}
 		}
 	}()
-	p := &plume{cmd: cmd}
 	t.Cleanup(func() {
 		p.kill()
 		<-ended
@@ -527,6 +537,117 @@ func testJMAPClient(t *testing.T, crash bool, storage ...string) {
 	case <-ended:
 	case <-time.After(4 * time.Second): // less than plume gives connections to finish
 		t.Error("the stream is still open")
+	}
+}
+
+// TestSend sends mail from a JMAP client and from a mail app. plume is killed after
+// the relay has taken a message, but before plume hears of it. The draft is still
+// there, and plume must not send it twice without telling the user.
+func TestSend(t *testing.T) {
+	t.Parallel()
+	settings := onServers(t, testservers.DatabaseURI(t))
+	relay := testservers.NewRelay(t, true)
+	certificate := filepath.Join(t.TempDir(), "relay.pem")
+	if err := os.WriteFile(certificate, relay.Certificate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	settings = append(settings, "PLUME_RELAY_ADDR="+relay.Addr, "SSL_CERT_FILE="+certificate,
+		relayUserVariable+"="+testservers.RelayUsername, relayPasswordVariable+"="+testservers.RelayPassword)
+	p := startPlume(t, settings...)
+	c := p.jmap(t)
+	me := c.Session.PrimaryAccounts[emailsubmission.URI]
+
+	byRole := make(map[mailbox.Role]jmap.ID)
+	for _, f := range jmapCall[*mailbox.GetResponse](t, c, &mailbox.Get{Account: me}).List {
+		byRole[f.Role] = f.ID
+	}
+	identities := jmapCall[*identity.GetResponse](t, c, &identity.Get{Account: me}).List
+	if len(identities) != 1 || identities[0].Email != testUser {
+		t.Fatalf("identities = %+v", identities)
+	}
+	set := jmapCall[*email.SetResponse](t, c, &email.Set{Account: me, Create: map[jmap.ID]*email.Email{"draft": {
+		MailboxIDs: map[jmap.ID]bool{byRole[mailbox.RoleDrafts]: true}, Keywords: map[string]bool{"$draft": true},
+		From: []*mail.Address{{Name: "Alice", Email: testUser}}, To: []*mail.Address{{Email: "bob@example.org"}}, Subject: "Lunch",
+		BodyValues: map[string]*email.BodyValue{"1": {Value: "Tomorrow?"}}, TextBody: []*email.BodyPart{{PartID: "1", Type: "text/plain"}},
+	}}})
+	if set.Created["draft"] == nil {
+		t.Fatalf("set = %+v", set)
+	}
+	submit := func(c *jmap.Client) (*emailsubmission.SetResponse, error) {
+		var req jmap.Request
+		req.Invoke(&emailsubmission.Set{
+			Account: me,
+			Create:  map[jmap.ID]*emailsubmission.EmailSubmission{"s": {IdentityID: identities[0].ID, EmailID: set.Created["draft"].ID}},
+			OnSuccessUpdateEmail: map[jmap.ID]jmap.Patch{"#s": {
+				"mailboxIds": map[jmap.ID]bool{byRole[mailbox.RoleSent]: true}, "keywords/$draft": nil,
+			}},
+		})
+		resp, err := c.Do(&req)
+		if err != nil {
+			return nil, err
+		}
+		r, ok := resp.Responses[0].Args.(*emailsubmission.SetResponse)
+		if !ok {
+			return nil, fmt.Errorf("got %+v", resp.Responses[0].Args)
+		}
+		return r, nil
+	}
+
+	accepted := relay.HoldAnswers()
+	failed := make(chan error, 1)
+	go func() {
+		_, err := submit(c)
+		failed <- err
+	}()
+	select {
+	case <-accepted:
+	case err := <-failed:
+		t.Fatal("nothing was sent:", err)
+	case <-time.After(time.Minute):
+		t.Fatal("nothing was sent")
+	}
+	p.kill()
+	if err := <-failed; err == nil {
+		t.Error("the client was told that the message was sent")
+	}
+	relay.Refuse(nil)
+
+	p = startPlume(t, settings...)
+	if _, msgs := p.read(t, "Drafts"); len(msgs) != 1 {
+		t.Fatalf("the drafts are %+v", msgs)
+	}
+	c = p.jmap(t)
+	if r, err := submit(c); err != nil || r.NotCreated["s"] == nil || r.NotCreated["s"].Type != "forbiddenToSend" {
+		t.Errorf("the user isn't told that it may have been sent: %+v, %v", r, err)
+	}
+	if sent, _ := relay.Sent(); len(sent) != 1 {
+		t.Errorf("sent %+v", sent)
+	}
+	if r, err := submit(c); err != nil || r.Created["s"] == nil {
+		t.Fatalf("submission = %+v, %v", r, err)
+	}
+	if sent, _ := relay.Sent(); len(sent) != 2 || sent[0].Data != sent[1].Data || !strings.Contains(sent[0].Data, "Subject: Lunch\r\n") {
+		t.Errorf("sent %+v", sent)
+	}
+	_, drafts := p.read(t, "Drafts")
+	if _, msgs := p.read(t, "Sent"); len(drafts) != 0 || len(msgs) != 1 || len(msgs[0].Flags) != 0 {
+		t.Errorf("drafts = %+v, sent = %+v", drafts, msgs)
+	}
+
+	// A mail app sends over SMTP, and saves its own copy.
+	app, err := smtp.Dial(p.submissionAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if err := app.Auth(sasl.NewPlainClient("", testUser, appPassword)); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SendMail(testUser, []string{"carol@example.org"}, strings.NewReader("From: "+testUser+"\r\nTo: carol@example.org\r\nSubject: App\r\n\r\nHi\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if sent, _ := relay.Sent(); len(sent) != 3 || !strings.Contains(sent[2].Data, "Subject: App\r\n") {
+		t.Errorf("sent %+v", sent)
 	}
 }
 
