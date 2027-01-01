@@ -2,10 +2,13 @@ package imapd_test
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/textproto"
 	"reflect"
 	"slices"
 	"strings"
@@ -73,6 +76,11 @@ func startWith(t *testing.T, backend store.Backend, quota int64, check authFunc)
 		}
 	}
 	smtpServer := smtpd.New(st, "mx.example.com", 1000, log)
+	smtpTLS, err := smtpd.TLSConfig("", "", "mx.example.com", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smtpServer.TLSConfig = smtpTLS
 	imapServer := imapd.New(st, authenticator{st, check}, 5000, log)
 
 	listen := func() net.Listener {
@@ -178,6 +186,82 @@ func testReceiveAndRead(t *testing.T, backend store.Backend) {
 		t.Errorf("reading the body did not set \\Seen: %v", msgs[0].Flags)
 	}
 
+	if n := s.count(t, bob); n != 0 {
+		t.Errorf("Bob has %d messages, want 0", n)
+	}
+}
+
+func TestStartTLS(t *testing.T) { testservers.Each(t, testStartTLS) }
+
+func testStartTLS(t *testing.T, backend store.Backend) {
+	s := start(t, backend, 1<<20)
+	s.send(t, hello, alice) // in the clear, which still has to work
+
+	conn, err := net.Dial("tcp", s.smtpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(time.Minute))
+	// expect reads one reply, and returns all its lines.
+	expect := func(r *textproto.Conn, code int) string {
+		t.Helper()
+		_, text, err := r.ReadResponse(code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return text
+	}
+	plain := textproto.NewConn(conn)
+	expect(plain, 220)
+	plain.PrintfLine("EHLO mail.example.org")
+	if caps := expect(plain, 250); !strings.Contains(caps, "STARTTLS") {
+		t.Fatalf("STARTTLS is not offered: %s", caps)
+	}
+	plain.PrintfLine("MAIL FROM:<mallory@example.org>")
+	expect(plain, 250)
+	// Someone on the network could add a command after STARTTLS, so that it seems to
+	// have come over TLS.
+	io.WriteString(conn, "STARTTLS\r\nRCPT TO:<"+bob+">\r\n")
+	expect(plain, 220)
+
+	encrypted := tls.Client(conn, &tls.Config{InsecureSkipVerify: true}) // as most mail servers do
+	if err := encrypted.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if err := encrypted.ConnectionState().PeerCertificates[0].VerifyHostname("mx.example.com"); err != nil {
+		t.Error(err)
+	}
+	c := textproto.NewConn(encrypted)
+	c.PrintfLine("RCPT TO:<%s>", alice)
+	if _, _, err := c.ReadResponse(502); err != nil {
+		t.Errorf("the sender from before TLS was kept, or the added command was obeyed: %v", err)
+	}
+	c.PrintfLine("EHLO mail.example.org")
+	if caps := expect(c, 250); strings.Contains(caps, "STARTTLS") {
+		t.Errorf("STARTTLS is offered again: %s", caps)
+	}
+	c.PrintfLine("MAIL FROM:<carol@example.org>")
+	expect(c, 250)
+	c.PrintfLine("RCPT TO:<%s>", alice)
+	expect(c, 250)
+	c.PrintfLine("DATA")
+	expect(c, 354)
+	w := c.DotWriter()
+	io.WriteString(w, hello)
+	w.Close()
+	expect(c, 250)
+
+	body := &imap.FetchItemBodySection{}
+	msgs := fetch(t, s.open(t, alice, nil), imap.SeqSet{{Start: 1}}, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{body}})
+	if len(msgs) != 2 {
+		t.Fatalf("got %d messages, want 2", len(msgs))
+	}
+	for i, protocol := range []string{"ESMTP", "ESMTPS"} {
+		if raw := string(msgs[i].FindBodySection(body)); !strings.Contains(raw, "by mx.example.com with "+protocol+"; ") {
+			t.Errorf("the Received header doesn't say %s: %q", protocol, raw)
+		}
+	}
 	if n := s.count(t, bob); n != 0 {
 		t.Errorf("Bob has %d messages, want 0", n)
 	}

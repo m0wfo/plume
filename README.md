@@ -53,11 +53,13 @@ Each option is a flag or an environment variable. The flag wins if both are set.
 | `--s3-bucket` | `PLUME_S3_BUCKET` | none | The bucket for raw messages |
 | `--s3-endpoint` | `PLUME_S3_ENDPOINT` | AWS | The URL of the object store, if it isn't AWS |
 | `--smtp-addr` | `PLUME_SMTP_ADDR` | `127.0.0.1:2525` | Where to receive mail |
+| `--smtp-tls-cert` | `PLUME_SMTP_TLS_CERT` | none | The PEM file with the [certificate for incoming mail](#encrypting-incoming-mail), and any intermediate ones |
+| `--smtp-tls-key` | `PLUME_SMTP_TLS_KEY` | none | The PEM file with its key |
 | `--imap-addr` | `PLUME_IMAP_ADDR` | `127.0.0.1:1143` | Where to serve IMAP. It has to be on this machine unless `--imap-proxy` is set |
 | `--imap-proxy` | `PLUME_IMAP_PROXY` | `none` | What handles TLS in front of IMAP. See [TLS](#tls) |
 | `--jmap-addr` | `PLUME_JMAP_ADDR` | `127.0.0.1:8080` | Where to serve [JMAP](#jmap). It has to be on this machine unless `--jmap-proxy` is set |
 | `--jmap-proxy` | `PLUME_JMAP_PROXY` | `none` | What handles TLS in front of JMAP. See [TLS](#tls) |
-| `--hostname` | `PLUME_HOSTNAME` | `localhost` | The name that the SMTP server gives for itself |
+| `--hostname` | `PLUME_HOSTNAME` | `localhost` | The name that the SMTP server gives for itself. Use the name in your domain's MX record |
 | `--max-message-bytes` | `PLUME_MAX_MESSAGE_BYTES` | 10 MiB | Larger messages are refused |
 | `--max-mailbox-bytes` | `PLUME_MAX_MAILBOX_BYTES` | 64 MiB | The most mail to keep for each user. Mail that does not fit is refused, and the sender can retry later. Deleted mail doesn't count, but takes up space for another day |
 
@@ -153,7 +155,7 @@ The username is the email address and the password is an app password. plume ask
 
 ## TLS
 
-plume has no TLS. A load balancer or similar has to handle it, and pass the plain connection on. Until you say so with
+plume has no TLS for IMAP and JMAP. A load balancer or similar has to handle it, and pass the plain connection on. Until you say so with
 `--imap-proxy` and `--jmap-proxy`, plume serves IMAP and JMAP only to its own machine.
 
 plume limits wrong passwords for each client address, so it has to know that address. Otherwise one attacker could stop everyone from
@@ -170,7 +172,20 @@ signing in on a new device. Choose how the proxy passes it on:
 The proxy in front of JMAP has to pass on the `Host` header, because the addresses in the session are built from it.
 
 Make sure that only the proxy can reach plume's IMAP and JMAP ports. Mail apps should use port 993 with TLS from the start, because plume
-does not offer `STARTTLS`.
+does not offer `STARTTLS` there.
+
+### Encrypting incoming mail
+
+Other mail servers connect in the clear and then switch to TLS with `STARTTLS`. A proxy such as Fly.io's can't do that for plume, so plume does it
+itself. Pass port 25 on to `--smtp-addr` as plain TCP, without a TLS or PROXY handler.
+
+This works without any settings. plume makes a certificate when it starts, which nobody has signed. Most mail servers encrypt with it all the same, because
+they [don't check certificates](https://www.rfc-editor.org/rfc/rfc7672#section-1.3). The few that do may refuse to deliver.
+
+For those, or to publish an [MTA-STS](https://www.rfc-editor.org/rfc/rfc8461) policy, get a certificate for `--hostname` from a public authority. Then set
+`--smtp-tls-cert` and `--smtp-tls-key`. plume doesn't renew it, but uses new files at once, without a restart.
+
+Mail from servers that don't use TLS still arrives. The `Received` header says `ESMTPS` if a message came over TLS, and `ESMTP` if not.
 
 ## What it does and doesn't do
 
@@ -180,7 +195,7 @@ does not offer `STARTTLS`.
   blocked nor treated specially.
 - Mail apps can read, search, flag and delete mail, file it in [folders](#folders), and add drafts and sent mail. `IDLE` reports new mail
   at once.
-- There is no spam filtering and no SPF, DKIM or DMARC check. SMTP has no `STARTTLS` either, so other servers deliver mail unencrypted.
+- There is no spam filtering and no SPF, DKIM or DMARC check.
 
 ## Layout
 
@@ -212,5 +227,5 @@ Every pull request runs it, and there a test that lacks a server or `mbsync` fai
 
 - The store, and every SMTP, IMAP and JMAP test, on DocumentDB and an S3 server as well as in memory.
 - Crashes while mail arrives: plume is killed, the database is killed, or the answer to a commit is lost.
-- plume as a separate process: a restart after a crash, and two copies of a mailbox that `mbsync` keeps the same, and a
+- plume as a separate process: a restart after a crash, a TLS certificate that is renewed, and two copies of a mailbox that `mbsync` keeps the same, and a
   JMAP [client library](https://git.sr.ht/~rockorager/go-jmap) that reads mail and saves a draft.

@@ -32,13 +32,15 @@ const (
 )
 
 type config struct {
-	Config    string `required:"" type:"existingfile" env:"PLUME_CONFIG" placeholder:"FILE" help:"YAML file with the identity provider and the users."`
-	SMTPAddr  string `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
-	IMAPAddr  string `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. It must be on this machine unless --imap-proxy is set."`
-	IMAPProxy string `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
-	JMAPAddr  string `name:"jmap-addr" env:"PLUME_JMAP_ADDR" default:"127.0.0.1:8080" help:"Address to serve JMAP on. It must be on this machine unless --jmap-proxy is set."`
-	JMAPProxy string `name:"jmap-proxy" env:"PLUME_JMAP_PROXY" enum:"none,plain,proxy-protocol,x-forwarded-for" default:"none" help:"What handles TLS in front of JMAP: none, plain, proxy-protocol, or x-forwarded-for (a proxy that adds the client's address to that header)."`
-	Hostname  string `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
+	Config      string `required:"" type:"existingfile" env:"PLUME_CONFIG" placeholder:"FILE" help:"YAML file with the identity provider and the users."`
+	SMTPAddr    string `name:"smtp-addr" env:"PLUME_SMTP_ADDR" default:"127.0.0.1:2525" help:"Address to receive mail on."`
+	SMTPTLSCert string `name:"smtp-tls-cert" env:"PLUME_SMTP_TLS_CERT" placeholder:"FILE" help:"PEM file with the certificate for STARTTLS, and any intermediate ones. Without it, plume makes one that nobody has signed."`
+	SMTPTLSKey  string `name:"smtp-tls-key" env:"PLUME_SMTP_TLS_KEY" placeholder:"FILE" help:"PEM file with the key of that certificate."`
+	IMAPAddr    string `name:"imap-addr" env:"PLUME_IMAP_ADDR" default:"127.0.0.1:1143" help:"Address to serve IMAP on. It must be on this machine unless --imap-proxy is set."`
+	IMAPProxy   string `name:"imap-proxy" env:"PLUME_IMAP_PROXY" enum:"none,plain,proxy-protocol" default:"none" help:"What handles TLS in front of IMAP: none, plain (a proxy that keeps the client's address) or proxy-protocol (one that sends it in a PROXY header)."`
+	JMAPAddr    string `name:"jmap-addr" env:"PLUME_JMAP_ADDR" default:"127.0.0.1:8080" help:"Address to serve JMAP on. It must be on this machine unless --jmap-proxy is set."`
+	JMAPProxy   string `name:"jmap-proxy" env:"PLUME_JMAP_PROXY" enum:"none,plain,proxy-protocol,x-forwarded-for" default:"none" help:"What handles TLS in front of JMAP: none, plain, proxy-protocol, or x-forwarded-for (a proxy that adds the client's address to that header)."`
+	Hostname    string `env:"PLUME_HOSTNAME" default:"localhost" help:"Name that the SMTP server gives for itself."`
 	// ClientSecret and DatabaseURI are not flags, because other users on the machine
 	// can see those.
 	ClientSecret    string `kong:"-"`
@@ -72,6 +74,10 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	if cfg.ClientSecret == "" {
 		return fmt.Errorf("set %s to plume's client secret at the identity provider", clientSecretVariable)
+	}
+	smtpTLS, err := smtpd.TLSConfig(cfg.SMTPTLSCert, cfg.SMTPTLSKey, cfg.Hostname, log)
+	if err != nil {
+		return fmt.Errorf("--smtp-tls-cert and --smtp-tls-key: %w", err)
 	}
 	backend, closeBackend, err := openBackend(ctx, cfg, log)
 	if err != nil {
@@ -115,6 +121,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	defer jmapListener.Close()
 
 	smtpServer := smtpd.New(st, cfg.Hostname, cfg.MaxMessageBytes, log)
+	smtpServer.TLSConfig = smtpTLS
 	imapServer := imapd.New(st, checker, cfg.MaxMessageBytes, log)
 
 	jmapServer := jmapd.New(st, checker, jmapd.Options{
@@ -189,7 +196,7 @@ func listenBehindProxy(addr, proxy, flag string) (net.Listener, error) {
 	default:
 		if tcp, ok := l.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
 			l.Close()
-			return nil, fmt.Errorf("refusing to listen on %s, because plume has no TLS and app passwords would cross the network in the clear: if a proxy handles TLS, set %s", addr, flag)
+			return nil, fmt.Errorf("refusing to listen on %s, because plume has no TLS there and app passwords would cross the network in the clear: if a proxy handles TLS, set %s", addr, flag)
 		}
 	}
 	return l, nil

@@ -18,7 +18,7 @@ import (
 )
 
 // New creates an SMTP server that accepts mail only for accounts in st. It
-// never relays.
+// never relays. To offer STARTTLS, set its TLSConfig.
 func New(st *store.Store, hostname string, maxMessageBytes int64, log *slog.Logger) *smtp.Server {
 	srv := smtp.NewServer(smtp.BackendFunc(func(c *smtp.Conn) (smtp.Session, error) {
 		return &session{conn: c, store: st, hostname: hostname, log: log}, nil
@@ -129,8 +129,12 @@ func (s *session) traceHeaders() []byte {
 	if err != nil {
 		host = "unknown"
 	}
-	return fmt.Appendf(nil, "Return-Path: <%s>\r\nReceived: from %s ([%s])\r\n\tby %s with ESMTP; %s\r\n",
-		stripControl(s.from), stripControl(s.conn.Hostname()), host, s.hostname, time.Now().Format(time.RFC1123Z))
+	protocol := "ESMTP"
+	if _, encrypted := s.conn.TLSConnectionState(); encrypted {
+		protocol = "ESMTPS" // RFC 3848
+	}
+	return fmt.Appendf(nil, "Return-Path: <%s>\r\nReceived: from %s ([%s])\r\n\tby %s with %s; %s\r\n",
+		stripControl(s.from), stripControl(s.conn.Hostname()), host, s.hostname, protocol, time.Now().Format(time.RFC1123Z))
 }
 
 // stripControl keeps text sent by the client from adding header lines.

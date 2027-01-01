@@ -3,13 +3,21 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	netsmtp "net/smtp"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -235,6 +243,86 @@ func TestKilledPlume(t *testing.T) {
 	if _, msgs := p.read(t, "INBOX"); len(msgs) != 3 || msgs[2].UID != 4 {
 		t.Errorf("a new message did not get UID 4: %v", msgs)
 	}
+}
+
+// TestRenewedCertificate delivers mail over TLS as a server that checks certificates
+// does, and replaces the certificate while plume runs.
+func TestRenewedCertificate(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	write := func(path string, content []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldCert, oldKey := newCertificate(t)
+	write(certFile, oldCert)
+	write(keyFile, oldKey)
+	p := startPlume(t, "PLUME_HOSTNAME=mx.example.com", "PLUME_SMTP_TLS_CERT="+certFile, "PLUME_SMTP_TLS_KEY="+keyFile)
+
+	deliver := func(trusted []byte) error {
+		c, err := netsmtp.Dial(p.smtpAddr)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(trusted)
+		if err := c.StartTLS(&tls.Config{ServerName: "mx.example.com", RootCAs: roots}); err != nil {
+			return err
+		}
+		if err := c.Mail("bob@example.org"); err != nil {
+			return err
+		}
+		if err := c.Rcpt(testUser); err != nil {
+			return err
+		}
+		w, err := c.Data()
+		if err != nil {
+			return err
+		}
+		io.WriteString(w, "From: bob@example.org\r\nSubject: Encrypted\r\n\r\nHi\r\n")
+		return w.Close()
+	}
+	if err := deliver(oldCert); err != nil {
+		t.Fatal(err)
+	}
+	newCert, newKey := newCertificate(t)
+	write(certFile, newCert)
+	if err := deliver(oldCert); err != nil {
+		t.Error("halfway through the renewal:", err)
+	}
+	write(keyFile, newKey)
+	if err := deliver(newCert); err != nil {
+		t.Error("after the renewal:", err)
+	}
+	if _, msgs := p.read(t, "INBOX"); len(msgs) != 3 {
+		t.Errorf("there are %d messages, want 3", len(msgs))
+	}
+}
+
+// newCertificate returns a certificate for mx.example.com and its key, as PEM.
+func newCertificate(t *testing.T) (cert, key []byte) {
+	t.Helper()
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{"mx.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, private.Public(), private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
 }
 
 // TestKilledDatabase kills the database while mail arrives. Senders try again when
