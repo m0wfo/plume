@@ -171,6 +171,9 @@ scripts/integration -run TestSyncWithMbsync .    # or one test, with the argumen
 docker compose down                              # stops the servers
 ```
 
+On Ubuntu 26.04, `mbsync` can't read the test's files in `/tmp` until you allow it, as the
+[workflow](.github/workflows/checks.yml) does.
+
 Every pull request runs it, and there a test that lacks a server or `mbsync` fails instead of being skipped. It covers:
 
 - The store, and every SMTP and IMAP test, on DocumentDB and an S3 server as well as in memory.

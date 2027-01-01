@@ -65,8 +65,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Ubuntu's AppArmor profile lets mbsync use only ~/Mail, but tests keep their
+      # files in /tmp.
       - name: Install mbsync
-        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends isync
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends isync
+          echo 'include <abstractions/user-tmp>' | sudo tee /etc/apparmor.d/local/mbsync
+          sudo apparmor_parser -r /etc/apparmor.d/mbsync
 
       # The script makes tests fail if they would skip, so none can go missing here.
       - name: Run all tests on real servers
